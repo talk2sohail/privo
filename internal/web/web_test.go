@@ -808,8 +808,8 @@ func TestSecurityHeaders(t *testing.T) {
 		t.Errorf("stylesheet: %d %q", css.StatusCode, css.Header.Get("Content-Type"))
 	}
 	for path, wantType := range map[string]string{
-		"/admin/assets/tokens.css":                         "text/css",
-		"/admin/assets/favicon.svg":                        "image/svg+xml",
+		"/admin/assets/tokens.css":                              "text/css",
+		"/admin/assets/favicon.svg":                             "image/svg+xml",
 		"/admin/assets/fonts/geist-sans-latin-400-normal.woff2": "font/woff2",
 	} {
 		asset := anon.get(path)
