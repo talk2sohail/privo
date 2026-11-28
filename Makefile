@@ -4,7 +4,7 @@ VERSION := $(shell tr -d '[:space:]' < internal/buildinfo/VERSION)
 LDFLAGS := -s -w
 IMAGE   ?= privo:$(VERSION)
 
-.PHONY: all build test vet lint vuln acceptance image clean ui ui-test ui-check ui-audit docs docs-serve docs-requirements e2e-install e2e-check e2e-doctor e2e-auth e2e-smoke e2e-release e2e-explore e2e-cleanup
+.PHONY: all build test vet lint vuln acceptance image clean ui ui-test ui-check ui-audit design-sync design-check docs docs-serve docs-requirements e2e-install e2e-check e2e-doctor e2e-auth e2e-smoke e2e-release e2e-explore e2e-cleanup
 
 all: vet lint test build
 
@@ -50,6 +50,28 @@ ui-check: ui-test
 # (web/.npmrc).
 ui-audit:
 	cd web && npm audit --omit=dev && npm audit signatures
+
+# Shared design tokens, brand mark, and self-hosted Geist fonts (docs/design-system.md).
+# Synced into site/public/ (standalone Dockerfile) and internal/web/assets/ (go:embed + Vite).
+design-sync:
+	mkdir -p site/public/fonts internal/web/assets/fonts
+	cp design/tokens.css site/public/tokens.css
+	cp design/tokens.css internal/web/assets/tokens.css
+	cp design/brand/favicon.svg site/public/favicon.svg
+	cp design/brand/favicon.svg internal/web/assets/favicon.svg
+	cp design/fonts/*.woff2 site/public/fonts/
+	cp design/fonts/*.woff2 internal/web/assets/fonts/
+
+design-check:
+	cmp -s design/tokens.css site/public/tokens.css
+	cmp -s design/tokens.css internal/web/assets/tokens.css
+	cmp -s design/brand/favicon.svg site/public/favicon.svg
+	cmp -s design/brand/favicon.svg internal/web/assets/favicon.svg
+	@for f in design/fonts/*.woff2; do \
+	  b=$$(basename "$$f"); \
+	  cmp -s "$$f" "site/public/fonts/$$b" || exit 1; \
+	  cmp -s "$$f" "internal/web/assets/fonts/$$b" || exit 1; \
+	done
 
 # The documentation site (mkdocs.yml, pages in docs/site/; docs/documentation-site.md).
 # Needs Python 3.12. Installs only the pinned, hashed requirements, and only

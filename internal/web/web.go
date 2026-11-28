@@ -31,7 +31,7 @@ import (
 	"privo.club/privo/internal/upstreamauth"
 )
 
-//go:embed templates/*.html assets/app.css
+//go:embed templates/*.html assets/app.css assets/tokens.css assets/favicon.svg assets/fonts/*.woff2
 var assets embed.FS
 
 // Defaults.
@@ -163,7 +163,7 @@ func New(o Options) *Server {
 		s.tmpl[name] = template.Must(template.ParseFS(assets, "templates/base.html", "templates/"+name+".html"))
 	}
 
-	s.csp = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+	s.csp = "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 	if u := o.PublicURL; u != nil {
 		if u.Path != "" {
 			s.missing = append(s.missing, "PRIVO_PUBLIC_URL (the admin site needs it without a path)")
@@ -235,6 +235,9 @@ func (s *Server) Routes(mux *http.ServeMux) {
 		}
 	}
 	mux.Handle("GET /admin/assets/app.css", s.wrap(s.stylesheet))
+	mux.Handle("GET /admin/assets/tokens.css", s.wrap(s.tokensStylesheet))
+	mux.Handle("GET /admin/assets/favicon.svg", s.wrap(s.faviconAsset))
+	mux.Handle("GET /admin/assets/fonts/{file}", s.wrap(s.fontAsset))
 	mux.Handle("GET /admin/{$}", s.wrap(s.home))
 	mux.Handle("GET /admin/signin", s.wrap(s.signInPage))
 	mux.Handle("GET /admin/setup/{token}", s.wrap(s.setupPage))
@@ -373,15 +376,35 @@ func (s *Server) disabled(w http.ResponseWriter, _ *http.Request) {
 		Lines: []string{"The admin site needs these settings before it can run. Set them and restart Privo."}, List: s.missing})
 }
 
-func (s *Server) stylesheet(w http.ResponseWriter, _ *http.Request) {
-	b, err := assets.ReadFile("assets/app.css")
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
+func (s *Server) stylesheet(w http.ResponseWriter, r *http.Request) {
+	s.staticAsset(w, r, "assets/app.css", "text/css; charset=utf-8", "public, max-age=3600")
+}
+
+func (s *Server) tokensStylesheet(w http.ResponseWriter, r *http.Request) {
+	s.staticAsset(w, r, "assets/tokens.css", "text/css; charset=utf-8", "public, max-age=3600")
+}
+
+func (s *Server) faviconAsset(w http.ResponseWriter, r *http.Request) {
+	s.staticAsset(w, r, "assets/favicon.svg", "image/svg+xml", "public, max-age=86400")
+}
+
+func (s *Server) fontAsset(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("file")
+	if !assetNameRe.MatchString(name) || !strings.HasSuffix(name, ".woff2") {
+		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	// Not content-hashed, so cached for a while rather than forever.
-	w.Header().Set("Cache-Control", "public, max-age=3600")
+	s.staticAsset(w, r, "assets/fonts/"+name, "font/woff2", immutable)
+}
+
+func (s *Server) staticAsset(w http.ResponseWriter, r *http.Request, name, contentType, cacheControl string) {
+	b, err := assets.ReadFile(name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", cacheControl)
 	_, _ = w.Write(b)
 }
 

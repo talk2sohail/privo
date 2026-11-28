@@ -236,7 +236,7 @@ const MIME = {
 // Fingerprint of the page assets. HTML references them as "?v=__V__", so every deploy that
 // changes an asset gets fresh URLs and Cloudflare/browser caches can never serve stale CSS or JS.
 const ASSET_VERSION = createHash("sha1")
-  .update(await Promise.all(["styles.css", "app.js", "admin.css", "admin.js", "favicon.svg", "og.png"]
+  .update(await Promise.all(["tokens.css", "styles.css", "app.js", "admin.css", "admin.js", "favicon.svg", "og.png"]
     .map((f) => readFile(path.join(PUBLIC_DIR, f)))).then((bufs) => Buffer.concat(bufs)))
   .digest("hex").slice(0, 10);
 

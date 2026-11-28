@@ -23,9 +23,9 @@ import (
 // embedded. This file serves it and is its only door to the admin API.
 
 const (
-	// appCSP allows the app's own script and nothing else: no inline script or
-	// style, no eval, no other origin.
-	appCSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; " +
+	// appCSP allows the app's own script, styles, fonts, and images and nothing
+	// else: no inline script or style, no eval, no other origin.
+	appCSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:; " +
 		"form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 	// csrfHeader carries the session's CSRF token on every bridge request. A
 	// form on another site cannot set it.
@@ -83,6 +83,10 @@ func loadApp(fsys fs.FS) (*app, error) {
 			ctype, script = "text/javascript; charset=utf-8", true
 		case ".css":
 			ctype = "text/css; charset=utf-8"
+		case ".woff2":
+			ctype = "font/woff2"
+		case ".svg":
+			ctype = "image/svg+xml"
 		}
 		if ctype == "" {
 			ctype = "application/octet-stream"

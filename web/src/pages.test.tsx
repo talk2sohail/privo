@@ -35,10 +35,24 @@ describe("the shell", () => {
     at("/admin/tokens");
     await start(session("member"), { "GET /admin/api/v1/me/tokens": { tokens: [] } });
     const nav = screen.getByRole("navigation", { name: "Pages" });
+    expect(nav.textContent).toContain("Workspace");
     expect(nav.textContent).toContain("Start");
     expect(nav.textContent).toContain("Tokens");
     expect(nav.textContent).toContain("Connections");
-    for (const hidden of ["Approvals", "Servers", "Teams", "Rules", "People", "Activity"]) expect(nav.textContent).not.toContain(hidden);
+    for (const hidden of ["Gateway", "Observe", "Approvals", "Servers", "Teams", "Rules", "People", "Activity"]) expect(nav.textContent).not.toContain(hidden);
+  });
+
+  it("groups owner navigation into Workspace, Gateway, and Observe and toggles the mobile drawer", async () => {
+    at("/admin/tokens");
+    await start(session("owner"), { "GET /admin/api/v1/me/tokens": { tokens: [] }, "GET /admin/api/v1/tokens": { tokens: [] } });
+    const nav = screen.getByRole("navigation", { name: "Pages" });
+    for (const group of ["Workspace", "Gateway", "Observe"]) expect(nav.textContent).toContain(group);
+    const toggle = screen.getByRole("button", { name: "Toggle navigation" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("refuses a page the role cannot use, without asking the server", async () => {

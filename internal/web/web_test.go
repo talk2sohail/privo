@@ -761,7 +761,7 @@ func TestPruneRemovesWhatCannotBeUsed(t *testing.T) {
 
 // ---- headers
 
-var cspRe = regexp.MustCompile(`^default-src 'none'; style-src 'self'; form-action 'self' http://127\.0\.0\.1:\d+; frame-ancestors 'none'; base-uri 'none'$`)
+var cspRe = regexp.MustCompile(`^default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; form-action 'self' http://127\.0\.0\.1:\d+; frame-ancestors 'none'; base-uri 'none'$`)
 
 func TestSecurityHeaders(t *testing.T) {
 	e := newEnv(t)
@@ -806,6 +806,16 @@ func TestSecurityHeaders(t *testing.T) {
 	css := anon.get("/admin/assets/app.css")
 	if css.StatusCode != http.StatusOK || !strings.HasPrefix(css.Header.Get("Content-Type"), "text/css") || css.Header.Get("X-Content-Type-Options") != "nosniff" || css.Body == "" {
 		t.Errorf("stylesheet: %d %q", css.StatusCode, css.Header.Get("Content-Type"))
+	}
+	for path, wantType := range map[string]string{
+		"/admin/assets/tokens.css":                         "text/css",
+		"/admin/assets/favicon.svg":                        "image/svg+xml",
+		"/admin/assets/fonts/geist-sans-latin-400-normal.woff2": "font/woff2",
+	} {
+		asset := anon.get(path)
+		if asset.StatusCode != http.StatusOK || !strings.HasPrefix(asset.Header.Get("Content-Type"), wantType) || asset.Header.Get("X-Content-Type-Options") != "nosniff" || asset.Body == "" {
+			t.Errorf("%s: %d %q", path, asset.StatusCode, asset.Header.Get("Content-Type"))
+		}
 	}
 	if app := b.get("/admin/approvals"); app.Header.Get("Content-Security-Policy") != appCSP || app.Header.Get("Referrer-Policy") != "same-origin" {
 		t.Errorf("app page headers: %v", app.Header)

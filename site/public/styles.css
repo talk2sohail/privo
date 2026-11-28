@@ -1,5 +1,6 @@
 /* Privo — privo.club landing page, 404 page, and waitlist dashboard.
-   Unified matte dark theme. Self-hosted fonts, strict CSP (no inline styles). */
+   Unified matte dark theme. Shared tokens come from /tokens.css (synced from design/tokens.css).
+   Self-hosted fonts, strict CSP (no inline styles). */
 
 /* ---------- fonts ---------- */
 @font-face { font-family: "Geist"; src: url(/fonts/geist-sans-latin-400-normal.woff2) format("woff2"); font-weight: 400; font-display: swap; }
@@ -7,48 +8,6 @@
 @font-face { font-family: "Geist"; src: url(/fonts/geist-sans-latin-600-normal.woff2) format("woff2"); font-weight: 600; font-display: swap; }
 @font-face { font-family: "Geist"; src: url(/fonts/geist-sans-latin-700-normal.woff2) format("woff2"); font-weight: 700; font-display: swap; }
 @font-face { font-family: "Geist Mono"; src: url(/fonts/geist-mono-latin-400-normal.woff2) format("woff2"); font-weight: 400; font-display: swap; }
-
-/* ---------- tokens ---------- */
-:root {
-  color-scheme: dark;
-  --bg: #090a0c;
-  --surface: #0e1014;
-  --surface-2: #14171d;
-  --surface-3: #1b1f27;
-  --code-bg: #060709;
-
-  --line: rgba(255, 255, 255, 0.08);
-  --line-2: rgba(255, 255, 255, 0.15);
-  --line-soft: rgba(255, 255, 255, 0.05);
-  --grid-hairline: #1c1f26;
-
-  --fg: #f3f4f6;
-  --text: #949ba6;
-  --muted: #646b77;
-  --faint: #484e59;
-
-  /* Privo mark coral (used with restraint) + protocol semantic states */
-  --brand: #ff7a59;
-  --ok: #34d399;
-  --ok-bg: rgba(52, 211, 153, 0.10);
-  --ok-line: rgba(52, 211, 153, 0.28);
-  --ask: #fbbf24;
-  --ask-bg: rgba(251, 191, 36, 0.10);
-  --ask-line: rgba(251, 191, 36, 0.28);
-  --deny: #f87171;
-  --deny-bg: rgba(248, 113, 113, 0.10);
-  --deny-line: rgba(248, 113, 113, 0.28);
-
-  --sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
-
-  --radius-sm: 5px;
-  --radius: 6px;
-  --radius-lg: 8px;
-  --max: 1140px;
-  --gutter: clamp(18px, 4vw, 32px);
-  --nav-h: 60px;
-}
 
 /* ---------- base ---------- */
 *, *::before, *::after { box-sizing: border-box; }
