@@ -3,13 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#090a0c">
 <title>{{.Title}} · Privo</title>
+<link rel="icon" href="/admin/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/admin/assets/tokens.css">
 <link rel="stylesheet" href="/admin/assets/app.css">
 </head>
 <body>
 <header class="bar">
-  <a class="brand" href="/admin/">Privo</a>
+  <a class="brand" href="/admin/">
+    <img src="/admin/assets/favicon.svg" alt="" width="24" height="24">
+    <span>Privo</span>
+  </a>
 {{if .User}}
   <nav><a href="/admin/">Back to Privo</a></nav>
   <form class="who" method="post" action="/admin/signout">
