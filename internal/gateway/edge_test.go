@@ -31,7 +31,7 @@ func (m *memTokenStore) TokenByID(_ context.Context, id string) (store.APIToken,
 	return t, nil
 }
 
-func makeGatewayToken(t *testing.T, ts *memTokenStore, org store.OrgID, userID string) string {
+func makeGatewayToken(t *testing.T, ts *memTokenStore, userID string) string {
 	t.Helper()
 	tok, err := token.New()
 	if err != nil {
@@ -39,7 +39,7 @@ func makeGatewayToken(t *testing.T, ts *memTokenStore, org store.OrgID, userID s
 	}
 	ts.tokens[tok.ID] = store.APIToken{
 		ID:         tok.ID,
-		OrgID:      org,
+		OrgID:      "org1",
 		Name:       "tok-" + tok.ID,
 		Role:       store.RoleMember,
 		Kind:       store.KindGateway,
@@ -61,7 +61,7 @@ func mcpPingReq(tok string, body io.Reader, contentLen int64) *http.Request {
 
 func TestEdgeBodyLimitAndUnbufferedHeader(t *testing.T) {
 	ts := &memTokenStore{tokens: map[string]store.APIToken{}}
-	tok := makeGatewayToken(t, ts, "org1", "u1")
+	tok := makeGatewayToken(t, ts, "u1")
 
 	var reasons []string
 	gw := &Gateway{
@@ -104,8 +104,8 @@ func TestEdgeBodyLimitAndUnbufferedHeader(t *testing.T) {
 
 func TestEdgeRateLimitPerTokenAndPerUser(t *testing.T) {
 	ts := &memTokenStore{tokens: map[string]store.APIToken{}}
-	tok1 := makeGatewayToken(t, ts, "org1", "u1")
-	tok2 := makeGatewayToken(t, ts, "org1", "u2")
+	tok1 := makeGatewayToken(t, ts, "u1")
+	tok2 := makeGatewayToken(t, ts, "u2")
 
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	var rejected int
@@ -158,7 +158,7 @@ func TestEdgeRateLimitPerTokenAndPerUser(t *testing.T) {
 
 func TestEdgePerCallerInFlightCap(t *testing.T) {
 	ts := &memTokenStore{tokens: map[string]store.APIToken{}}
-	tok := makeGatewayToken(t, ts, "org1", "u1")
+	tok := makeGatewayToken(t, ts, "u1")
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
