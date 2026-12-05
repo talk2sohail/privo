@@ -70,8 +70,21 @@ func (s *Server) notFoundInvite(w http.ResponseWriter) {
 		"Ask the person who invited you for a new one.")
 }
 
+func (s *Server) inviteRedeemPage(w http.ResponseWriter, _ *http.Request) {
+	s.render(w, http.StatusOK, "redeem", pageData{
+		Title:        "Join Privo",
+		Heading:      "Join Privo",
+		Lines:        []string{"Paste the invite code you received to continue."},
+		RedeemAction: "/admin/invite",
+		RedeemLabel:  "Invite code",
+	})
+}
+
 func (s *Server) invitePage(w http.ResponseWriter, r *http.Request) {
-	token := r.PathValue("token")
+	if !s.allowPublicIP(w, r) || !s.form(w, r) {
+		return
+	}
+	token := strings.TrimSpace(r.PostForm.Get("token"))
 	if !validInviteToken(token) {
 		s.notFoundInvite(w)
 		return

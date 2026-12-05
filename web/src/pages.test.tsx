@@ -303,13 +303,13 @@ describe("people", () => {
     at("/admin/people");
     const srv = await start(session("owner"), {
       "GET /admin/api/v1/members": { members: [{ person: "ada", name: "Ada Lovelace", roles: ["owner"], github_login: "ada-gh", removed: false }] },
-      "POST /admin/api/v1/invites": () => [201, { invite: { person: "bob", roles: ["approver", "member"], url: "https://privo.example/admin/invite/privo_invite_x", expires_at: "2026-11-06T00:00:00Z" } }],
+      "POST /admin/api/v1/invites": () => [201, { invite: { person: "bob", roles: ["approver", "member"], url: "https://privo.example/admin/invite#privo_invite_x", expires_at: "2026-11-06T00:00:00Z" } }],
     });
     await screen.findByText("(you)");
     fireEvent.input(document.querySelector('input[name="person"]')!, { target: { value: " bob " } });
     fireEvent.click(within(screen.getByRole("group", { name: "Roles" })).getByLabelText(/^approver/));
     fireEvent.click(screen.getByRole("button", { name: "Create invite link" }));
-    await screen.findByText("https://privo.example/admin/invite/privo_invite_x");
+    await screen.findByText("https://privo.example/admin/invite#privo_invite_x");
     expect(srv.writes()[0]!.body).toEqual({ person: "bob", roles: ["approver", "member"] });
     expect(screen.getByText("approver, member")).toBeTruthy();
   });

@@ -85,6 +85,16 @@ type Gateway struct {
 	CallTimeout time.Duration
 	// Telemetry records how each call went (ADR 0024); nil records nothing.
 	Telemetry *telemetry.Recorder
+	// MaxBodyBytes caps /mcp HTTP request bodies (default MaxRequestBodyBytes).
+	MaxBodyBytes int64
+	// RateLimitRPS caps sustained requests/second per caller on /mcp; 0 disables.
+	RateLimitRPS int
+	// MaxInFlightPerCaller caps concurrent /mcp requests per caller; 0 disables.
+	MaxInFlightPerCaller int
+	// OnReject is called when an edge limit rejects a request.
+	OnReject func(reason string)
+	// Now overrides the clock for rate-limit tests.
+	Now func() time.Time
 
 	hiddenMu sync.Mutex
 	hidden   map[string]time.Time // last record of a hidden call, per caller, server and reason
@@ -107,10 +117,11 @@ func (g *Gateway) Handler() http.Handler {
 	server.AddReceivingMiddleware(safe.Recover(g.Logger, "gateway"), g.middleware)
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{Stateless: true, Logger: g.Logger})
-	return mcpauth.RequireBearerToken(g.Auth.MCPVerifier(), &mcpauth.RequireBearerTokenOptions{
+	authed := mcpauth.RequireBearerToken(g.Auth.MCPVerifier(), &mcpauth.RequireBearerTokenOptions{
 		ResourceMetadataURL: g.ResourceMetadataURL,
 		Scopes:              g.Scopes,
-	})(h)
+	})(g.stage2Wrap(h))
+	return g.edgeWrap(authed)
 }
 
 func (g *Gateway) middleware(next mcp.MethodHandler) mcp.MethodHandler {

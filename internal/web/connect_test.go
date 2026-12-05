@@ -504,7 +504,7 @@ func (e *env) invite(person, role string) string {
 
 func (e *env) claimInvite(b *browser, token string, u ghUser) page {
 	e.t.Helper()
-	if p := b.get("/admin/invite/" + token); p.StatusCode != http.StatusOK {
+	if p := b.post("/admin/invite", url.Values{"token": {token}}); p.StatusCode != http.StatusOK {
 		e.t.Fatalf("invite page: %d", p.StatusCode)
 	}
 	start := b.post("/auth/github/start", url.Values{"invite_token": {token}})
@@ -519,9 +519,13 @@ func TestInviteClaimCreatesMemberWithRole(t *testing.T) {
 	e := newConnEnv(t)
 	token := e.invite("ada", store.RoleMember)
 	b := e.browser()
-	page := b.get("/admin/invite/" + token)
+	page := b.post("/admin/invite", url.Values{"token": {token}})
 	if !strings.Contains(page.Body, "<strong>ada</strong>") || !strings.Contains(page.Body, "<strong>member</strong>") {
 		t.Fatalf("invite page: %s", page.Body)
+	}
+	// Tokens in URL paths are never accepted.
+	if p := e.browser().get("/admin/invite/" + token); p.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /admin/invite/<token>: status %d, want 404", p.StatusCode)
 	}
 	cb := e.claimInvite(b, token, ghUser{ID: 7007, Login: "Ada-GH"})
 	if cb.StatusCode != http.StatusSeeOther || cb.Header.Get("Location") != "/admin/start" {
@@ -535,11 +539,11 @@ func TestInviteClaimCreatesMemberWithRole(t *testing.T) {
 		t.Fatal("no session after claiming")
 	}
 	// Used up.
-	if p := e.browser().get("/admin/invite/" + token); p.StatusCode != http.StatusNotFound {
+	if p := e.browser().post("/admin/invite", url.Values{"token": {token}}); p.StatusCode != http.StatusNotFound {
 		t.Fatalf("used invite: %d", p.StatusCode)
 	}
 	for _, bad := range []string{"privo_invite_short", "privo_setup_" + strings.Repeat("A", 43), "privo_invite_" + strings.Repeat("A", 43)} {
-		if p := e.browser().get("/admin/invite/" + bad); p.StatusCode != http.StatusNotFound {
+		if p := e.browser().post("/admin/invite", url.Values{"token": {bad}}); p.StatusCode != http.StatusNotFound {
 			t.Errorf("bad invite %q: %d", bad, p.StatusCode)
 		}
 	}
@@ -556,7 +560,7 @@ func TestInviteRefusedForExistingMember(t *testing.T) {
 	if cb.StatusCode != http.StatusConflict {
 		t.Fatalf("claim by a member: %d", cb.StatusCode)
 	}
-	if p := e.browser().get("/admin/invite/" + token); p.StatusCode != http.StatusOK {
+	if p := e.browser().post("/admin/invite", url.Values{"token": {token}}); p.StatusCode != http.StatusOK {
 		t.Fatalf("the refused claim used up the invite: %d", p.StatusCode)
 	}
 }

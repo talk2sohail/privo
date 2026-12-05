@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -44,7 +45,7 @@ func TestDisabledWithoutConfiguration(t *testing.T) {
 	srv.Routes(mux)
 	b := &browser{t: t, h: mux, pub: "http://localhost", cookies: map[string]*http.Cookie{}}
 	for _, tc := range []struct{ method, path string }{
-		{"GET", "/admin/signin"}, {"GET", "/admin/approvals"}, {"GET", "/admin/setup/privo_setup_x"}, {"POST", "/auth/github/start"},
+		{"GET", "/admin/signin"}, {"GET", "/admin/approvals"}, {"GET", "/admin/setup"}, {"POST", "/admin/setup"}, {"POST", "/auth/github/start"},
 		{"GET", "/auth/github/callback?code=a&state=b"}, {"POST", "/admin/signout"}, {"GET", "/admin/"},
 	} {
 		var form url.Values
@@ -109,10 +110,14 @@ func TestSetupFlowCreatesOwner(t *testing.T) {
 		t.Errorf("no setup.claim audit event: %v", e.adminActions())
 	}
 	// The link is spent: every way of using it again looks the same as an unknown one.
-	again := e.browser().get("/admin/setup/" + token)
-	unknown := e.browser().get("/admin/setup/" + func() string { p, _, _ := NewSetupToken(); return p }())
+	again := e.browser().post("/admin/setup", url.Values{"token": {token}})
+	unknown := e.browser().post("/admin/setup", url.Values{"token": {func() string { p, _, _ := NewSetupToken(); return p }()}})
 	if again.StatusCode != http.StatusNotFound || unknown.StatusCode != http.StatusNotFound || again.Body != unknown.Body {
 		t.Errorf("spent link: %d, unknown link: %d (bodies equal: %v)", again.StatusCode, unknown.StatusCode, again.Body == unknown.Body)
+	}
+	// Tokens in URL paths are never accepted (prevents proxy access-log leakage).
+	if pathAttempt := e.browser().get("/admin/setup/" + token); pathAttempt.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /admin/setup/<token>: status %d, want 404", pathAttempt.StatusCode)
 	}
 }
 
@@ -773,8 +778,8 @@ func TestSecurityHeaders(t *testing.T) {
 
 	pages := map[string]page{
 		"signin":       anon.get("/admin/signin"),
-		"setup":        anon.get("/admin/setup/" + token),
-		"setup 404":    anon.get("/admin/setup/privo_setup_" + strings.Repeat("A", 43)),
+		"setup":        anon.post("/admin/setup", url.Values{"token": {token}}),
+		"setup 404":    anon.post("/admin/setup", url.Values{"token": {"privo_setup_" + strings.Repeat("A", 43)}}),
 		"redirect":     anon.get("/admin/"),
 		"403":          b.post("/admin/signout", nil),
 		"405":          anon.get("/auth/github/start"),
@@ -810,12 +815,24 @@ func TestSecurityHeaders(t *testing.T) {
 	for path, wantType := range map[string]string{
 		"/admin/assets/tokens.css":                              "text/css",
 		"/admin/assets/favicon.svg":                             "image/svg+xml",
+		"/admin/assets/redeem.js":                               "text/javascript",
 		"/admin/assets/fonts/geist-sans-latin-400-normal.woff2": "font/woff2",
 	} {
 		asset := anon.get(path)
 		if asset.StatusCode != http.StatusOK || !strings.HasPrefix(asset.Header.Get("Content-Type"), wantType) || asset.Header.Get("X-Content-Type-Options") != "nosniff" || asset.Body == "" {
 			t.Errorf("%s: %d %q", path, asset.StatusCode, asset.Header.Get("Content-Type"))
 		}
+	}
+	for _, path := range []string{"/admin/setup", "/admin/invite"} {
+		rp := anon.get(path)
+		if rp.StatusCode != http.StatusOK || !strings.Contains(rp.Header.Get("Content-Security-Policy"), "script-src 'self';") || !strings.Contains(rp.Body, `/admin/assets/redeem.js`) {
+			t.Errorf("GET %s: status=%d csp=%q", path, rp.StatusCode, rp.Header.Get("Content-Security-Policy"))
+		}
+	}
+	// Cross-origin POST to /admin/setup is refused.
+	badOrigin := anon.do(http.MethodPost, "/admin/setup", url.Values{"token": {token}}, map[string]string{"Origin": "https://evil.example"})
+	if badOrigin.StatusCode != http.StatusForbidden {
+		t.Errorf("cross-origin POST /admin/setup: status=%d, want 403", badOrigin.StatusCode)
 	}
 	if app := b.get("/admin/approvals"); app.Header.Get("Content-Security-Policy") != appCSP || app.Header.Get("Referrer-Policy") != "same-origin" {
 		t.Errorf("app page headers: %v", app.Header)
@@ -937,5 +954,37 @@ func TestRunPrunesNowAndStopsWithItsContext(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not stop when its context was cancelled")
+	}
+}
+
+func TestPublicAuthRateLimitRespectsTrustedProxies(t *testing.T) {
+	var rejected int
+	e := newEnv(t, func(o *Options) {
+		o.PublicRateLimitRPS = 1 // burst = max(3*1, 10) = 10
+		o.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+		o.OnReject = func(reason string) {
+			if reason == "rate_limit" {
+				rejected++
+			}
+		}
+	})
+	b := e.browser()
+	hdrA := map[string]string{"X-Forwarded-For": "203.0.113.10"}
+	hdrB := map[string]string{"X-Forwarded-For": "203.0.113.11"}
+	for i := range 10 {
+		if res := b.do(http.MethodPost, "/admin/setup", url.Values{"token": {"bad"}}, hdrA); res.StatusCode != http.StatusNotFound {
+			t.Fatalf("burst %d: got %d, want 404", i, res.StatusCode)
+		}
+	}
+	res := b.do(http.MethodPost, "/admin/setup", url.Values{"token": {"bad"}}, hdrA)
+	if res.StatusCode != http.StatusTooManyRequests || res.Header.Get("Retry-After") == "" {
+		t.Fatalf("11th from client A: status=%d Retry-After=%q, want 429", res.StatusCode, res.Header.Get("Retry-After"))
+	}
+	if rejected != 1 {
+		t.Fatalf("rejected = %d, want 1", rejected)
+	}
+	// A different client behind the same trusted proxy is unaffected.
+	if resB := b.do(http.MethodPost, "/admin/setup", url.Values{"token": {"bad"}}, hdrB); resB.StatusCode != http.StatusNotFound {
+		t.Fatalf("client B: got %d, want 404", resB.StatusCode)
 	}
 }
