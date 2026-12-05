@@ -65,6 +65,12 @@ type Config struct {
 	// (PRIVO_TRUSTED_PROXIES, CIDRs), so per-address limits count the client
 	// named in X-Forwarded-For and not the proxy.
 	TrustedProxies []netip.Prefix
+	// MaxInFlight caps concurrent HTTP requests across the server with 503
+	// shedding (PRIVO_MAX_INFLIGHT, ADR 0010). Health endpoints are exempt.
+	MaxInFlight int
+	// RateLimitRPS is the sustained per-caller requests/second allowed on /mcp
+	// (PRIVO_RATE_LIMIT_RPS, ADR 0001 stage 2); 0 disables per-caller limits.
+	RateLimitRPS int
 	// TokenTTL is the default personal token lifetime (PRIVO_TOKEN_TTL).
 	TokenTTL time.Duration
 	// ApprovalHold is how long a call waits for a person's decision before the
@@ -114,6 +120,12 @@ const (
 	DefaultBackupKeep = 7
 	MinBackupInterval = time.Second
 	MaxBackupKeep     = 1000
+
+	// Edge shedding and rate limits (ADR 0001 stage 2, ADR 0010).
+	DefaultMaxInFlight  = 512
+	MaxMaxInFlight      = 100000
+	DefaultRateLimitRPS = 20
+	MaxRateLimitRPS     = 10000
 
 	// Call statistics and the diagnostic log (ADR 0024).
 	DefaultTelemetryRetentionDays = 30
@@ -174,6 +186,24 @@ func Load(getenv func(string) string) (Config, error) {
 			continue
 		}
 		cfg.TrustedProxies = append(cfg.TrustedProxies, p.Masked())
+	}
+	cfg.MaxInFlight = DefaultMaxInFlight
+	if v := strings.TrimSpace(getenv("PRIVO_MAX_INFLIGHT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > MaxMaxInFlight {
+			errs = append(errs, fmt.Errorf("PRIVO_MAX_INFLIGHT %q: must be an integer from 1 to %d", v, MaxMaxInFlight))
+		} else {
+			cfg.MaxInFlight = n
+		}
+	}
+	cfg.RateLimitRPS = DefaultRateLimitRPS
+	if v := strings.TrimSpace(getenv("PRIVO_RATE_LIMIT_RPS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > MaxRateLimitRPS {
+			errs = append(errs, fmt.Errorf("PRIVO_RATE_LIMIT_RPS %q: must be an integer from 0 (off) to %d", v, MaxRateLimitRPS))
+		} else {
+			cfg.RateLimitRPS = n
+		}
 	}
 	for _, d := range []struct {
 		name string

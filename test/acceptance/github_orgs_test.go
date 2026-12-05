@@ -29,7 +29,7 @@ func TestSignInLimitedToAGitHubOrg(t *testing.T) {
 	}
 	link := inv["invite"].(map[string]any)["url"].(string)
 	p := newPerson(t, g)
-	_, body := p.do(http.MethodGet, link, nil, nil)
+	_, body := p.redeemLink(link)
 	gh.as = fakeGitHubUser{ID: 3, Login: "mallory-gh", Name: "Mallory"}
 	start, _ := p.do(http.MethodPost, g.base+"/auth/github/start", url.Values{"invite_token": {inviteTokenField.FindStringSubmatch(body)[1]}}, nil)
 	cb, page := p.signInThroughGitHub(start)

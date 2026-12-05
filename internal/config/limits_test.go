@@ -44,3 +44,37 @@ func TestUpstreamLimitsConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestEdgeLimitsConfig(t *testing.T) {
+	cfg, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxInFlight != DefaultMaxInFlight || cfg.RateLimitRPS != DefaultRateLimitRPS {
+		t.Fatalf("defaults: max_inflight=%d rate_limit_rps=%d", cfg.MaxInFlight, cfg.RateLimitRPS)
+	}
+	cfg, err = Load(env(map[string]string{
+		"PRIVO_MAX_INFLIGHT":   "128",
+		"PRIVO_RATE_LIMIT_RPS": "0",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxInFlight != 128 || cfg.RateLimitRPS != 0 {
+		t.Fatalf("overrides: max_inflight=%d rate_limit_rps=%d", cfg.MaxInFlight, cfg.RateLimitRPS)
+	}
+	for _, tc := range []struct{ name, value string }{
+		{"PRIVO_MAX_INFLIGHT", "0"},
+		{"PRIVO_MAX_INFLIGHT", "-5"},
+		{"PRIVO_MAX_INFLIGHT", "999999"},
+		{"PRIVO_MAX_INFLIGHT", "many"},
+		{"PRIVO_RATE_LIMIT_RPS", "-1"},
+		{"PRIVO_RATE_LIMIT_RPS", "50000"},
+		{"PRIVO_RATE_LIMIT_RPS", "fast"},
+	} {
+		_, err := Load(env(map[string]string{tc.name: tc.value}))
+		if err == nil || !strings.Contains(err.Error(), tc.name) {
+			t.Errorf("%s=%q: error %v, want one that names the variable", tc.name, tc.value, err)
+		}
+	}
+}

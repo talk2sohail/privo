@@ -63,7 +63,7 @@ func TestAdminUIFromScratch(t *testing.T) {
 		t.Fatal(err)
 	}
 	boss := newPerson(t, g)
-	_, body := boss.do(http.MethodGet, strings.TrimSpace(string(out)), nil, nil)
+	_, body := boss.redeemLink(strings.TrimSpace(string(out)))
 	gh.as = fakeGitHubUser{ID: 1, Login: "boss", Name: "Boss"}
 	start, _ := boss.do(http.MethodPost, g.base+"/auth/github/start", url.Values{"setup_token": {setupTokenField.FindStringSubmatch(body)[1]}}, nil)
 	if cb, _ := boss.signInThroughGitHub(start); cb.Header.Get("Location") != "/admin/servers" {
@@ -115,11 +115,11 @@ func TestAdminUIFromScratch(t *testing.T) {
 	code, inv := boss.app(http.MethodPost, "/v1/invites", map[string]any{"person": "ada", "role": "member"}, nil)
 	invite, _ := inv["invite"].(map[string]any)
 	link, _ := invite["url"].(string)
-	if code != http.StatusCreated || !strings.Contains(link, "/admin/invite/privo_invite_") {
+	if code != http.StatusCreated || !strings.Contains(link, "/admin/invite#privo_invite_") {
 		t.Fatalf("invite: %d %v", code, inv)
 	}
 	ada := newPerson(t, g)
-	_, body = ada.do(http.MethodGet, link, nil, nil)
+	_, body = ada.redeemLink(link)
 	gh.as = fakeGitHubUser{ID: 2, Login: "ada-gh", Name: "Ada"}
 	start, _ = ada.do(http.MethodPost, g.base+"/auth/github/start", url.Values{"invite_token": {inviteTokenField.FindStringSubmatch(body)[1]}}, nil)
 	if cb, _ := ada.signInThroughGitHub(start); cb.StatusCode != http.StatusSeeOther || cb.Header.Get("Location") != "/admin/start" {

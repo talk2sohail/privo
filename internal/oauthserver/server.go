@@ -24,6 +24,7 @@ import (
 	"privo.club/privo/internal/clientip"
 	"privo.club/privo/internal/egress"
 	"privo.club/privo/internal/ids"
+	"privo.club/privo/internal/limit"
 	"privo.club/privo/internal/store"
 	"privo.club/privo/internal/vault"
 )
@@ -92,8 +93,10 @@ type Options struct {
 	// on registrations per address counts the client, not the proxy (review
 	// of 2026-11-15, S-01).
 	TrustedProxies []netip.Prefix
-	Logger         *slog.Logger
-	Now            func() time.Time
+	// OnReject is called when a request is rate limited at the OAuth edge.
+	OnReject func(reason string)
+	Logger   *slog.Logger
+	Now      func() time.Time
 
 	CodeTTL, AccessTTL, RefreshTTL, GrantTTL time.Duration
 }
@@ -109,6 +112,7 @@ type Server struct {
 	regMu  sync.Mutex
 	regs   map[string][]time.Time // registrations by address
 	regsAt time.Time
+	ipLim  *limit.GCRA // per-address rate limit on /oauth/token and /oauth/revoke
 }
 
 // NewDocumentClient returns the HTTP client metadata documents are fetched
@@ -147,7 +151,13 @@ func New(ctx context.Context, o Options) (*Server, error) {
 			*d.v = d.def
 		}
 	}
-	s := &Server{o: o, resource: o.Issuer + "/mcp", log: o.Logger, regs: map[string][]time.Time{}}
+	s := &Server{
+		o:        o,
+		resource: o.Issuer + "/mcp",
+		log:      o.Logger,
+		regs:     map[string][]time.Time{},
+		ipLim:    limit.NewGCRA(20, 60, o.Now),
+	}
 	secret, err := s.signingKey(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("oauthserver: signing key: %w", err)
@@ -441,7 +451,23 @@ func writeOAuthError(w http.ResponseWriter, status int, code, description string
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": code, "error_description": description})
 }
 
+func (s *Server) allowAddress(w http.ResponseWriter, r *http.Request) bool {
+	key := clientip.Key(clientip.From(r, s.o.TrustedProxies))
+	if ok, wait := s.ipLim.Allow(key); !ok {
+		if s.o.OnReject != nil {
+			s.o.OnReject("rate_limit")
+		}
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", limit.RetryAfterSeconds(wait)))
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "Too many requests; retry shortly.")
+		return false
+	}
+	return true
+}
+
 func (s *Server) token(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAddress(w, r) {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	if err := r.ParseForm(); err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "The request body could not be read as a form.")
@@ -503,6 +529,9 @@ func (s *Server) clientName(ctx context.Context, id string) string {
 // revoke is the revocation endpoint (RFC 7009). Revoking either token ends
 // the grant: the client is done with it.
 func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAddress(w, r) {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	if err := r.ParseForm(); err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "The request body could not be read as a form.")

@@ -56,10 +56,11 @@ docker exec <container> /privo admin setup-link --person ada
 
 `--person` is the name your tokens carry (by default, your GitHub login in
 lowercase). The command prints a link like
-`https://privo.example.com/admin/setup/privo_setup_...`. Open it within an
-hour, choose **Continue with GitHub**, and sign in with the GitHub account
-that should own this Privo. The link works once, and a new link cancels the
-old one.
+`https://privo.example.com/admin/setup#privo_setup_...`. The secret travels in
+the URL fragment (never sent to reverse proxies or logged in access logs). Open
+it within an hour, choose **Continue with GitHub**, and sign in with the GitHub
+account that should own this Privo. The link works once, and a new link cancels
+the old one.
 
 !!! warning
     Treat the setup link as a secret until you have used it: whoever opens it

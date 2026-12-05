@@ -135,3 +135,91 @@ func TestShutdownTimeoutForcesClose(t *testing.T) {
 		t.Fatal("shutdown did not respect the timeout")
 	}
 }
+
+func TestSecurityHeadersAndHSTS(t *testing.T) {
+	base, cancel, done := start(t, Options{Secure: true})
+	defer func() {
+		cancel()
+		<-done
+	}()
+	resp, err := http.Get(base + "/version") //nolint:noctx // test
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if got := resp.Header.Get("Strict-Transport-Security"); got != "max-age=31536000" {
+		t.Errorf("HSTS = %q, want max-age=31536000", got)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+
+	// Plain HTTP loopback (Secure: false) must not emit HSTS.
+	base2, cancel2, done2 := start(t, Options{Secure: false})
+	defer func() {
+		cancel2()
+		<-done2
+	}()
+	resp2, err := http.Get(base2 + "/version") //nolint:noctx // test
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if got := resp2.Header.Get("Strict-Transport-Security"); got != "" {
+		t.Errorf("HSTS on insecure = %q, want empty", got)
+	}
+}
+
+func TestMaxInFlightSheddingExemptsHealth(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var rejected string
+	base, cancel, done := start(t, Options{
+		MaxInFlight: 1,
+		OnReject:    func(reason string) { rejected = reason },
+		Routes: func(mux *http.ServeMux) {
+			mux.HandleFunc("GET /work", func(w http.ResponseWriter, _ *http.Request) {
+				close(entered)
+				<-release
+				_, _ = w.Write([]byte("ok"))
+			})
+		},
+	})
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	firstDone := make(chan int, 1)
+	go func() {
+		code, _ := get(t, base+"/work")
+		firstDone <- code
+	}()
+	<-entered
+
+	// Second non-health request is shed with 503 + Retry-After.
+	resp, err := http.Get(base + "/work") //nolint:noctx // test
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "1" {
+		t.Fatalf("shed response: status=%d Retry-After=%q, want 503 and 1", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if rejected != "inflight" {
+		t.Fatalf("rejected reason = %q, want inflight", rejected)
+	}
+
+	// Health endpoints remain exempt even when at capacity.
+	if code, _ := get(t, base+"/livez"); code != http.StatusOK {
+		t.Fatalf("/livez while full = %d, want 200", code)
+	}
+	if code, _ := get(t, base+"/readyz"); code != http.StatusOK {
+		t.Fatalf("/readyz while full = %d, want 200", code)
+	}
+
+	close(release)
+	if code := <-firstDone; code != http.StatusOK {
+		t.Fatalf("first request = %d, want 200", code)
+	}
+}

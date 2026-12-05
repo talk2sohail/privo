@@ -1,0 +1,11 @@
+{{define "content"}}
+<section class="card narrow">
+  <h1>{{.Heading}}</h1>
+{{range .Lines}}  <p>{{.}}</p>
+{{end}}  <form id="redeem-form" method="post" action="{{.RedeemAction}}" autocomplete="off">
+    <label>{{.RedeemLabel}} <input id="redeem-token" type="password" name="token" required maxlength="256" autocomplete="off" spellcheck="false"></label>
+    <button type="submit" class="primary">Continue</button>
+  </form>
+</section>
+<script src="/admin/assets/redeem.js" defer></script>
+{{end}}
