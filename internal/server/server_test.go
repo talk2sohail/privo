@@ -140,7 +140,9 @@ func TestSecurityHeadersAndHSTS(t *testing.T) {
 	base, cancel, done := start(t, Options{Secure: true})
 	defer func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
 	}()
 	resp, err := http.Get(base + "/version") //nolint:noctx // test
 	if err != nil {
@@ -158,7 +160,9 @@ func TestSecurityHeadersAndHSTS(t *testing.T) {
 	base2, cancel2, done2 := start(t, Options{Secure: false})
 	defer func() {
 		cancel2()
-		<-done2
+		if err := <-done2; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
 	}()
 	resp2, err := http.Get(base2 + "/version") //nolint:noctx // test
 	if err != nil {
@@ -187,7 +191,9 @@ func TestMaxInFlightSheddingExemptsHealth(t *testing.T) {
 	})
 	defer func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
 	}()
 
 	firstDone := make(chan int, 1)

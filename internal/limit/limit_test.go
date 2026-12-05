@@ -84,8 +84,10 @@ func TestRetryAfterSeconds(t *testing.T) {
 
 func TestInFlightConcurrentCap(t *testing.T) {
 	f := NewInFlight(4)
-	if !f.Acquire() || !f.Acquire() || !f.Acquire() || !f.Acquire() {
-		t.Fatal("failed to acquire within cap")
+	for i := range 4 {
+		if !f.Acquire() {
+			t.Fatalf("failed to acquire slot %d within cap", i)
+		}
 	}
 	if f.Acquire() {
 		t.Fatal("acquired beyond cap")
@@ -125,8 +127,10 @@ func TestInFlightConcurrentCap(t *testing.T) {
 
 func TestKeyedInFlight(t *testing.T) {
 	k := NewKeyedInFlight(2)
-	if !k.Acquire("a") || !k.Acquire("a") {
-		t.Fatal("failed within key cap")
+	for i := range 2 {
+		if !k.Acquire("a") {
+			t.Fatalf("failed to acquire slot %d within key cap", i)
+		}
 	}
 	if k.Acquire("a") {
 		t.Fatal("acquired beyond key cap")

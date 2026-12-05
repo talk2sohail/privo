@@ -126,13 +126,13 @@ type InFlight struct {
 	cur atomic.Int64
 }
 
-// NewInFlight returns a global concurrency limiter with capacity max.
-// Non-positive max returns nil (unlimited).
-func NewInFlight(max int) *InFlight {
-	if max <= 0 {
+// NewInFlight returns a global concurrency limiter with capacity n.
+// Non-positive n returns nil (unlimited).
+func NewInFlight(n int) *InFlight {
+	if n <= 0 {
 		return nil
 	}
-	return &InFlight{cap: int64(max)}
+	return &InFlight{cap: int64(n)}
 }
 
 // Acquire attempts to claim one slot. If it returns true, the caller must call
@@ -175,13 +175,13 @@ type KeyedInFlight struct {
 	cur map[string]int
 }
 
-// NewKeyedInFlight returns a per-key concurrency limiter. Non-positive max
+// NewKeyedInFlight returns a per-key concurrency limiter. Non-positive n
 // returns nil (unlimited).
-func NewKeyedInFlight(max int) *KeyedInFlight {
-	if max <= 0 {
+func NewKeyedInFlight(n int) *KeyedInFlight {
+	if n <= 0 {
 		return nil
 	}
-	return &KeyedInFlight{cap: max, cur: map[string]int{}}
+	return &KeyedInFlight{cap: n, cur: map[string]int{}}
 }
 
 // Acquire claims one slot for key. If it returns true, call Release(key) once.
