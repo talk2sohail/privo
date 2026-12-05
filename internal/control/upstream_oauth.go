@@ -290,7 +290,9 @@ func CreateInvite(ctx context.Context, st *store.Store, org store.OrgID, publicU
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	return publicURL.JoinPath("admin", "invite", plain).String(), expires, nil
+	u := publicURL.JoinPath("admin", "invite")
+	u.Fragment = plain
+	return u.String(), expires, nil
 }
 
 func (a *API) createInvite(w http.ResponseWriter, r *http.Request, p auth.Principal) error {

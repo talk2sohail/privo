@@ -20,18 +20,22 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"privo.club/privo/internal/auth"
+	"privo.club/privo/internal/clientip"
 	"privo.club/privo/internal/githubauth"
 	"privo.club/privo/internal/ids"
+	"privo.club/privo/internal/limit"
 	"privo.club/privo/internal/store"
 	"privo.club/privo/internal/upstreamauth"
 )
 
-//go:embed templates/*.html assets/app.css assets/tokens.css assets/favicon.svg assets/fonts/*.woff2
+//go:embed templates/*.html assets/app.css assets/tokens.css assets/favicon.svg assets/redeem.js assets/fonts/*.woff2
 var assets embed.FS
 
 // Defaults.
@@ -117,6 +121,16 @@ type Options struct {
 	// (ADR 0019). The site needs both.
 	API API
 	App fs.FS
+
+	// TrustedProxies are the reverse proxies in front of Privo, so per-IP
+	// rate limits on public auth endpoints count the client address.
+	TrustedProxies []netip.Prefix
+	// PublicRateLimitRPS caps sustained requests/second per client address on
+	// unauthenticated auth routes (setup/invite redemption, sign-in start and
+	// callback). Zero disables per-IP rate limiting.
+	PublicRateLimitRPS int
+	// OnReject is called when an edge rate limit rejects a request.
+	OnReject func(reason string)
 }
 
 // Server is the admin website.
@@ -131,6 +145,7 @@ type Server struct {
 	origin          string // the public origin, as browsers send it in Origin
 	secure          bool
 	csp             string
+	redeemCSP       string
 	callback        string
 	connectCallback string
 	missing         []string
@@ -141,6 +156,7 @@ type Server struct {
 	authzCookie                                string // an authorization request waiting for sign-in (oauth.go)
 	finished                                   finished
 	denials                                    denials
+	ipLim                                      *limit.GCRA
 }
 
 // New builds a Server. It never fails: a missing setting disables the site and
@@ -159,11 +175,15 @@ func New(o Options) *Server {
 	if s.o.MaxAge <= 0 {
 		s.o.MaxAge = defaultMaxAge
 	}
-	for _, name := range []string{"signin", "setup", "message", "invite", "connect", "connectkey", "consent"} {
+	for _, name := range []string{"signin", "setup", "redeem", "message", "invite", "connect", "connectkey", "consent"} {
 		s.tmpl[name] = template.Must(template.ParseFS(assets, "templates/base.html", "templates/"+name+".html"))
 	}
 
 	s.csp = "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+	s.redeemCSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+	if o.PublicRateLimitRPS > 0 {
+		s.ipLim = limit.NewGCRA(float64(o.PublicRateLimitRPS), max(3*o.PublicRateLimitRPS, 10), s.now)
+	}
 	if u := o.PublicURL; u != nil {
 		if u.Path != "" {
 			s.missing = append(s.missing, "PRIVO_PUBLIC_URL (the admin site needs it without a path)")
@@ -237,14 +257,17 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.Handle("GET /admin/assets/app.css", s.wrap(s.stylesheet))
 	mux.Handle("GET /admin/assets/tokens.css", s.wrap(s.tokensStylesheet))
 	mux.Handle("GET /admin/assets/favicon.svg", s.wrap(s.faviconAsset))
+	mux.Handle("GET /admin/assets/redeem.js", s.wrap(s.redeemScript))
 	mux.Handle("GET /admin/assets/fonts/{file}", s.wrap(s.fontAsset))
 	mux.Handle("GET /admin/{$}", s.wrap(s.home))
 	mux.Handle("GET /admin/signin", s.wrap(s.signInPage))
-	mux.Handle("GET /admin/setup/{token}", s.wrap(s.setupPage))
+	mux.Handle("GET /admin/setup", s.redeemWrap(s.setupRedeemPage))
+	mux.Handle("POST /admin/setup", s.wrap(s.setupPage))
 	mux.Handle("POST /auth/github/start", s.wrap(s.start))
 	mux.Handle("GET /auth/github/callback", s.wrap(s.callbackHandler))
 	mux.Handle("POST /admin/signout", s.wrap(s.signOut))
-	mux.Handle("GET /admin/invite/{token}", s.wrap(s.invitePage))
+	mux.Handle("GET /admin/invite", s.redeemWrap(s.inviteRedeemPage))
+	mux.Handle("POST /admin/invite", s.wrap(s.invitePage))
 	s.appRoutes(mux)
 	if s.connections() {
 		mux.Handle("GET /connect/callback", s.wrap(s.connectCallbackHandler))
@@ -305,6 +328,30 @@ func (s *Server) wrap(h http.HandlerFunc) http.Handler {
 	})
 }
 
+// redeemWrap is wrap with script-src 'self' for the static fragment-redeemer
+// script on GET /admin/setup and GET /admin/invite.
+func (s *Server) redeemWrap(h http.HandlerFunc) http.Handler {
+	return s.wrap(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", s.redeemCSP)
+		h(w, r)
+	})
+}
+
+// allowPublicIP enforces per-address rate limiting on unauthenticated auth
+// routes (setup/invite redemption, sign-in start and callback).
+func (s *Server) allowPublicIP(w http.ResponseWriter, r *http.Request) bool {
+	key := clientip.Key(clientip.From(r, s.o.TrustedProxies))
+	if ok, wait := s.ipLim.Allow(key); !ok {
+		if s.o.OnReject != nil {
+			s.o.OnReject("rate_limit")
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(limit.RetryAfterSeconds(wait)))
+		s.message(w, http.StatusTooManyRequests, "Too many requests", "Wait a moment and try again.")
+		return false
+	}
+	return true
+}
+
 // ---- pages
 
 type pageData struct {
@@ -322,6 +369,10 @@ type pageData struct {
 	// setup page
 	SetupToken string
 	Expires    string
+
+	// redeem page (setup/invite fragment or manual paste)
+	RedeemAction string
+	RedeemLabel  string
 
 	// connect page of a server that takes each person's own key (ADR 0023)
 	KeyHelp, KeyHelpURL string
@@ -406,6 +457,10 @@ func (s *Server) staticAsset(w http.ResponseWriter, r *http.Request, name, conte
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", cacheControl)
 	_, _ = w.Write(b)
+}
+
+func (s *Server) redeemScript(w http.ResponseWriter, r *http.Request) {
+	s.staticAsset(w, r, "assets/redeem.js", "text/javascript; charset=utf-8", "public, max-age=3600")
 }
 
 func (s *Server) home(w http.ResponseWriter, r *http.Request) {

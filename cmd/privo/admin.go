@@ -179,7 +179,7 @@ func setupLinkCmd(args []string, stdout, stderr io.Writer, getenv func(string) s
 		_, _ = fmt.Fprintf(stderr, "privo: %v\n", err)
 		return 1
 	}
-	_, _ = fmt.Fprintln(stdout, strings.TrimSuffix(cfg.PublicURL.String(), "/")+"/admin/setup/"+plain)
+	_, _ = fmt.Fprintln(stdout, strings.TrimSuffix(cfg.PublicURL.String(), "/")+"/admin/setup#"+plain)
 	_, _ = fmt.Fprintln(stderr, "Open this link in your browser within 1 hour. It works once, and it makes the GitHub account you sign in with the owner. Making a new link cancels this one.")
 	if missing := webCfg.Missing(cfg.PublicURL); len(missing) > 0 {
 		_, _ = fmt.Fprintf(stderr, "Sign-in will not work until these are set and Privo is restarted: %s\n", strings.Join(missing, ", "))

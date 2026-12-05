@@ -21,6 +21,7 @@ type Metrics struct {
 	mu        sync.Mutex
 	calls     map[[3]string]uint64 // server, method, outcome
 	durations map[[2]string]*histogram
+	rejected  map[string]uint64 // edge rejections by reason
 	dropped   atomic.Uint64
 	auditLost atomic.Uint64
 	// Upstreams reports each server's connection state at scrape time; nil
@@ -45,7 +46,11 @@ type histogram struct {
 
 // NewMetrics makes an empty set.
 func NewMetrics() *Metrics {
-	return &Metrics{calls: map[[3]string]uint64{}, durations: map[[2]string]*histogram{}}
+	return &Metrics{
+		calls:     map[[3]string]uint64{},
+		durations: map[[2]string]*histogram{},
+		rejected:  map[string]uint64{},
+	}
 }
 
 // ObserveCall counts one call and its total duration.
@@ -90,6 +95,20 @@ func (m *Metrics) AddAuditLost(n int) {
 		return
 	}
 	m.auditLost.Add(uint64(n))
+}
+
+// AddRejected counts an HTTP request rejected at the edge (inflight,
+// rate_limit, body_too_large).
+func (m *Metrics) AddRejected(reason string) {
+	if m == nil || reason == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.rejected == nil {
+		m.rejected = map[string]uint64{}
+	}
+	m.rejected[reason]++
+	m.mu.Unlock()
 }
 
 // Handler serves the metrics in the Prometheus text format.
@@ -140,6 +159,17 @@ func (m *Metrics) Write(w io.Writer) {
 		fmt.Fprintf(&b, "privo_mcp_call_duration_seconds_bucket{%s,le=\"+Inf\"} %d\n", labels, h.n)
 		fmt.Fprintf(&b, "privo_mcp_call_duration_seconds_sum{%s} %s\n", labels, strconv.FormatFloat(h.sum, 'g', -1, 64))
 		fmt.Fprintf(&b, "privo_mcp_call_duration_seconds_count{%s} %d\n", labels, h.n)
+	}
+	rejKeys := make([]string, 0, len(m.rejected))
+	for k := range m.rejected {
+		rejKeys = append(rejKeys, k)
+	}
+	slices.Sort(rejKeys)
+	if len(rejKeys) > 0 {
+		b.WriteString("# HELP privo_http_rejected_total HTTP requests rejected by edge limits.\n# TYPE privo_http_rejected_total counter\n")
+		for _, k := range rejKeys {
+			fmt.Fprintf(&b, "privo_http_rejected_total{reason=%s} %d\n", quote(k), m.rejected[k])
+		}
 	}
 	m.mu.Unlock()
 

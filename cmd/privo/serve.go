@@ -87,6 +87,9 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	if getenv("PRIVO_MASTER_KEY") != "" {
 		logger.Warn("master key given as PRIVO_MASTER_KEY; prefer PRIVO_MASTER_KEY_FILE: an environment variable stays readable in /proc/<pid>/environ for the life of the process")
 	}
+	if cfg.PublicURL != nil && cfg.PublicURL.Scheme == "https" && len(cfg.TrustedProxies) == 0 {
+		logger.Warn("PRIVO_PUBLIC_URL uses https but PRIVO_TRUSTED_PROXIES is empty; per-IP rate limits will count the reverse proxy address instead of clients")
+	}
 	keys, err := vault.LoadKeyProvider(getenv)
 	if err != nil {
 		return err
@@ -218,8 +221,10 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	base := publicBase(cfg, ln)
 	prm := base + "/.well-known/oauth-protected-resource/mcp"
 	approvals := &approval.Service{Store: st, Keys: kr, Hold: cfg.ApprovalHold}
+	perCallerInFlight := min(gateway.DefaultMaxInFlightPerCaller, cfg.MaxInFlight)
 	gw := &gateway.Gateway{Store: st, Upstream: mgr, Keys: kr, Audit: aw, Auth: authn, Approval: approvals, Logger: logger,
-		ResourceMetadataURL: prm, BaseURL: base, CallTimeout: cfg.CallTimeout, Telemetry: rec}
+		ResourceMetadataURL: prm, BaseURL: base, CallTimeout: cfg.CallTimeout, Telemetry: rec,
+		RateLimitRPS: cfg.RateLimitRPS, MaxInFlightPerCaller: perCallerInFlight, OnReject: metrics.AddRejected}
 	api := &control.API{Store: st, Keys: kr, AuditKeys: keys, Auth: authn, Upstream: mgr, Audit: aw, Approval: approvals, Egress: policy, Logger: logger,
 		TokenTTL: cfg.TokenTTL, OAuth: oauthClient, Grants: grantSvc, Telemetry: rec, TelemetryRetentionDays: cfg.TelemetryRetentionDays}
 	if grantSvc != nil {
@@ -237,7 +242,7 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 		clients := &oauthserver.Clients{Org: org.ID, Store: st, Policy: webCfg.OAuthClients, HTTP: oauthserver.NewDocumentClient(egress.Policy{})}
 		authServer, err = oauthserver.New(ctx, oauthserver.Options{Org: org.ID, Store: st, Keys: kr, Audit: aw, Clients: clients,
 			Issuer: strings.TrimSuffix(cfg.PublicURL.String(), "/"), Registration: webCfg.OAuthRegistration,
-			TrustedProxies: cfg.TrustedProxies, Logger: logger})
+			TrustedProxies: cfg.TrustedProxies, OnReject: metrics.AddRejected, Logger: logger})
 		if err != nil {
 			return err
 		}
@@ -249,7 +254,7 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 		logger.Warn("PRIVO_OAUTH_SERVER is on but web sign-in is not set up; the authorization server stays off")
 	}
 
-	site := adminSite(webCfg, cfg, policy, st, org.ID, aw, logger, siteConnections{grants: grantSvc, oauth: oauthClient, upstream: mgr, api: api, keys: kr, authServer: authServer})
+	site := adminSite(webCfg, cfg, policy, st, org.ID, aw, logger, siteConnections{grants: grantSvc, oauth: oauthClient, upstream: mgr, api: api, keys: kr, authServer: authServer, onReject: metrics.AddRejected})
 	siteCtx, stopSite := context.WithCancel(ctx)
 	siteDone := make(chan struct{})
 	go func() { site.Run(siteCtx, 10*time.Minute); close(siteDone) }()
@@ -266,6 +271,7 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	}
 	srv := server.New(server.Options{
 		Logger: logger, Health: reg, ShutdownTimeout: cfg.ShutdownTimeout, Home: home,
+		Secure: cfg.PublicURL != nil && cfg.PublicURL.Scheme == "https", MaxInFlight: cfg.MaxInFlight, OnReject: metrics.AddRejected,
 		Routes: func(mux *http.ServeMux) {
 			mux.Handle("/mcp", gw.Handler())
 			api.Routes(mux)
@@ -392,6 +398,7 @@ type siteConnections struct {
 	keys     *keyring.Keyring // seals the cookie of a sign-in in flight (ADR 0016 amendment 1)
 	// authServer is Privo's own authorization server; nil while it is off.
 	authServer *oauthserver.Server
+	onReject   func(string)
 }
 
 // pruneEvery runs a clean-up now and then until ctx ends. Correctness never
@@ -415,7 +422,8 @@ func pruneEvery(ctx context.Context, every time.Duration, logger *slog.Logger, w
 // still returned, off: it answers 503 and says which settings to add.
 func adminSite(webCfg config.Web, cfg config.Config, policy egress.Policy, st *store.Store, org store.OrgID, aw *audit.Writer, logger *slog.Logger, conn siteConnections) *web.Server {
 	opts := web.Options{Store: st, Org: org, Audit: aw, Logger: logger, PublicURL: cfg.PublicURL, App: webapp.Dist(),
-		IdleTimeout: webCfg.IdleTimeout, MaxAge: webCfg.MaxAge, Missing: webCfg.Missing(cfg.PublicURL)}
+		IdleTimeout: webCfg.IdleTimeout, MaxAge: webCfg.MaxAge, Missing: webCfg.Missing(cfg.PublicURL),
+		TrustedProxies: cfg.TrustedProxies, PublicRateLimitRPS: cfg.RateLimitRPS, OnReject: conn.onReject}
 	if conn.grants != nil && conn.oauth != nil && conn.upstream != nil {
 		opts.Grants, opts.OAuth, opts.Upstream = conn.grants, conn.oauth, conn.upstream
 	}

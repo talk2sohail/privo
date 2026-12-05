@@ -68,9 +68,11 @@ See the [configuration reference](configuration.md) for every setting (including
 
 !!! warning
     Treat the setup link as a secret until claimed: it works once and expires
-    after 1 hour, and it sits in the URL path, so a proxy's access log may
-    record it. Privo cannot require GitHub 2FA; turn it on for accounts that
-    approve tool calls (an organisation can require it).
+    after 1 hour. The secret travels in the URL fragment (`#privo_setup_...`)
+    so reverse proxies never see or log it in access logs, and the browser
+    strips it from the address bar on load. Privo cannot require GitHub 2FA;
+    turn it on for accounts that approve tool calls (an organisation can
+    require it).
 
 Sessions end after 2 hours idle or 12 hours in all
 (`PRIVO_SESSION_IDLE_TIMEOUT`, `PRIVO_SESSION_MAX_AGE`). With GitHub

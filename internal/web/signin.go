@@ -20,9 +20,26 @@ func (s *Server) notFoundSetup(w http.ResponseWriter) {
 		"Ask for a new one by running “privo admin setup-link” on the server.")
 }
 
-// setupPage shows the page behind a setup link. It never writes anything.
+// setupRedeemPage renders the clean URL landing page for /admin/setup.
+// Secrets travel in the URL fragment (#token, never sent to proxies) and are
+// submitted via POST /admin/setup by redeem.js, or pasted manually without JS.
+func (s *Server) setupRedeemPage(w http.ResponseWriter, _ *http.Request) {
+	s.render(w, http.StatusOK, "redeem", pageData{
+		Title:        "Set up Privo",
+		Heading:      "Set up Privo",
+		Lines:        []string{"Paste the setup code printed by “privo admin setup-link” to continue."},
+		RedeemAction: "/admin/setup",
+		RedeemLabel:  "Setup code",
+	})
+}
+
+// setupPage shows the confirmation page for a setup token sent in the POST
+// body (never in the URL path). It never writes anything.
 func (s *Server) setupPage(w http.ResponseWriter, r *http.Request) {
-	token := r.PathValue("token")
+	if !s.allowPublicIP(w, r) || !s.form(w, r) {
+		return
+	}
+	token := strings.TrimSpace(r.PostForm.Get("token"))
 	if !validSetupToken(token) {
 		s.notFoundSetup(w)
 		return
@@ -43,7 +60,7 @@ func (s *Server) setupPage(w http.ResponseWriter, r *http.Request) {
 // from posting it. Neither stops a script, so start writes nothing: the
 // sign-in in flight goes into a sealed cookie (ADR 0016 amendment 1).
 func (s *Server) start(w http.ResponseWriter, r *http.Request) {
-	if !s.form(w, r) {
+	if !s.allowPublicIP(w, r) || !s.form(w, r) {
 		return
 	}
 	in := signIn{Purpose: purposeSignIn}
@@ -108,6 +125,9 @@ func (s *Server) signInFailed(w http.ResponseWriter, status int, lines ...string
 // purpose, the link being claimed and the PKCE verifier come from the cookie
 // alone, never from the request.
 func (s *Server) callbackHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.allowPublicIP(w, r) {
+		return
+	}
 	q := r.URL.Query()
 	state, code := q.Get("state"), q.Get("code")
 	const notHere = "This sign-in was not started in this browser, or it has expired."

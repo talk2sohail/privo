@@ -262,7 +262,7 @@ func newOAuthWorld(t *testing.T, dynamic bool, extraEnv ...string) *oauthWorld {
 		t.Fatal(err)
 	}
 	w.boss = newPerson(t, g)
-	_, body := w.boss.do(http.MethodGet, strings.TrimSpace(string(out)), nil, nil)
+	_, body := w.boss.redeemLink(strings.TrimSpace(string(out)))
 	m := setupTokenField.FindStringSubmatch(body)
 	w.gh.as = fakeGitHubUser{ID: 1, Login: "boss", Name: "Boss"}
 	start, _ := w.boss.do(http.MethodPost, g.base+"/auth/github/start", url.Values{"setup_token": {m[1]}}, nil)
@@ -316,7 +316,7 @@ func TestUpstreamOAuthTwoPeople(t *testing.T) {
 	inv := g.api(http.MethodPost, "/api/v1/invites", g.owner, map[string]any{"person": "ada", "role": "member"}, http.StatusCreated)
 	link, _ := inv["invite"].(map[string]any)["url"].(string)
 	adaWeb := newPerson(t, g)
-	_, body := adaWeb.do(http.MethodGet, link, nil, nil)
+	_, body := adaWeb.redeemLink(link)
 	m := inviteTokenField.FindStringSubmatch(body)
 	if m == nil {
 		t.Fatalf("invite page:\n%s", body)
