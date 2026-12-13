@@ -111,6 +111,15 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	if err := kr.EnsureOrgKey(ctx, org.ID); err != nil {
 		return err
 	}
+	if len(keys.Previous()) > 0 {
+		res, err := kr.RewrapLocal(ctx, org.ID, "system", "system", "serve")
+		if err != nil {
+			return fmt.Errorf("rotating org keys under the new master key: %w", err)
+		}
+		if res.Rewrapped > 0 {
+			logger.Info("re-wrapped org keys under the current master key", "rewrapped", res.Rewrapped, "already_current", res.AlreadyCurrent)
+		}
+	}
 	// A database restored with the wrong master key would start and then fail on
 	// every credential. Opening the org key once makes that a clear stop.
 	if _, _, err := kr.Current(ctx, org.ID); err != nil {
@@ -197,6 +206,12 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	// The tamper-evident chain (ADR 0006, 0028): seal new events every few
 	// seconds, signed with a key derived from the master key.
 	sealer := &audit.Sealer{Store: st, Keys: keys, Org: org.ID, Logger: logger}
+	if len(keys.Previous()) > 0 {
+		if err := sealer.Endorse(ctx); err != nil {
+			return fmt.Errorf("endorsing the previous audit signing key during rotation: %w", err)
+		}
+		logger.Info("master key rotation complete; you may now remove PRIVO_MASTER_KEY_PREVIOUS_FILE and restart")
+	}
 	sealCtx, stopSeal := context.WithCancel(ctx)
 	sealDone := make(chan struct{})
 	go func() { sealer.Run(sealCtx); close(sealDone) }()

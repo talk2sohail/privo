@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"privo.club/privo/internal/ids"
 	"privo.club/privo/internal/store"
 	"privo.club/privo/internal/vault"
 )
@@ -26,7 +27,9 @@ const DefaultCacheTTL = 5 * time.Minute
 type Store interface {
 	CurrentOrgKey(ctx context.Context, org store.OrgID) (store.OrgKey, error)
 	OrgKeyVersion(ctx context.Context, org store.OrgID, version uint32) (store.OrgKey, error)
+	ListOrgKeys(ctx context.Context, org store.OrgID) ([]store.OrgKey, error)
 	InsertOrgKey(ctx context.Context, org store.OrgID, k store.OrgKey) error
+	UpdateOrgKeyWrappedDEK(ctx context.Context, org store.OrgID, version uint32, wrapped []byte, ev store.AuditEvent) error
 }
 
 // Keyring resolves and caches org data keys.
@@ -135,4 +138,68 @@ func (k *Keyring) unwrap(org store.OrgID, rec store.OrgKey) ([]byte, error) {
 	k.cache[cacheKey{org, rec.Version}] = cached{dek: dek, expires: k.now().Add(k.ttl)}
 	k.mu.Unlock()
 	return dek, nil
+}
+
+// RewrapResult reports what RewrapLocal did for an organisation's keys.
+type RewrapResult struct {
+	Rewrapped       int
+	AlreadyCurrent  int
+	SkippedNonLocal int
+}
+
+// RewrapLocal re-wraps every local org DEK wrapped under the previous master
+// key so it is wrapped under the current master key (ADR 0003). Existing
+// credentials remain decryptable without touching credential rows because the
+// underlying DEK bytes and version stay identical. Safe to call repeatedly:
+// keys already wrapped under Current() are left untouched.
+func (k *Keyring) RewrapLocal(ctx context.Context, org store.OrgID, actor, actorID, client string) (RewrapResult, error) {
+	p, ok := k.providers[LocalProvider]
+	if !ok || p == nil || len(p.Current()) == 0 {
+		return RewrapResult{}, errors.New("keyring: local key provider is not configured")
+	}
+	keys, err := k.store.ListOrgKeys(ctx, org)
+	if err != nil {
+		return RewrapResult{}, fmt.Errorf("keyring: list org keys: %w", err)
+	}
+	var res RewrapResult
+	for _, rec := range keys {
+		if rec.Provider != LocalProvider {
+			res.SkippedNonLocal++
+			continue
+		}
+		if _, err := vault.UnwrapDEK(p.Current(), rec.WrappedDEK, string(org), rec.Version); err == nil {
+			res.AlreadyCurrent++
+			continue
+		}
+		if len(p.Previous()) == 0 {
+			return res, fmt.Errorf("keyring: key version %d cannot be unwrapped by the current master key (set PRIVO_MASTER_KEY_PREVIOUS_FILE to the retiring key)", rec.Version)
+		}
+		dek, err := vault.UnwrapDEK(p.Previous(), rec.WrappedDEK, string(org), rec.Version)
+		if err != nil {
+			return res, fmt.Errorf("keyring: cannot unwrap key version %d with current or previous master key: %w", rec.Version, err)
+		}
+		wrapped, err := vault.WrapDEK(p.Current(), dek, string(org), rec.Version)
+		if err != nil {
+			return res, fmt.Errorf("keyring: wrap key version %d: %w", rec.Version, err)
+		}
+		ev := store.AuditEvent{
+			ID:       ids.New(),
+			CallID:   ids.New(),
+			Time:     k.now(),
+			Actor:    actor,
+			ActorID:  actorID,
+			Client:   client,
+			Action:   fmt.Sprintf("key.rewrap:v%d", rec.Version),
+			Decision: "allow",
+			Outcome:  "ok",
+		}
+		if err := k.store.UpdateOrgKeyWrappedDEK(ctx, org, rec.Version, wrapped, ev); err != nil {
+			return res, fmt.Errorf("keyring: update key version %d: %w", rec.Version, err)
+		}
+		k.mu.Lock()
+		k.cache[cacheKey{org, rec.Version}] = cached{dek: dek, expires: k.now().Add(k.ttl)}
+		k.mu.Unlock()
+		res.Rewrapped++
+	}
+	return res, nil
 }

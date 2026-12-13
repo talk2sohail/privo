@@ -86,3 +86,47 @@ func (s *Store) InsertOrgKey(ctx context.Context, org OrgID, k OrgKey) error {
 		VALUES (?, ?, ?, ?, ?, ?)`, org, k.Version, k.Provider, k.KeyRef, k.WrappedDEK, ts(time.Now()))
 	return mapErr(err)
 }
+
+// ListOrgKeys returns every key version of an org, oldest first.
+func (s *Store) ListOrgKeys(ctx context.Context, org OrgID) ([]OrgKey, error) {
+	rows, err := s.r.QueryContext(ctx, `
+		SELECT version, provider, key_ref, wrapped_dek FROM org_keys
+		WHERE org_id = ? ORDER BY version ASC`, org)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []OrgKey
+	for rows.Next() {
+		var k OrgKey
+		if err := rows.Scan(&k.Version, &k.Provider, &k.KeyRef, &k.WrappedDEK); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+// UpdateOrgKeyWrappedDEK replaces the wrapped DEK for one org key version
+// during KEK rotation (ADR 0003) and records the admin audit event in the same
+// transaction.
+func (s *Store) UpdateOrgKeyWrappedDEK(ctx context.Context, org OrgID, version uint32, wrapped []byte, ev AuditEvent) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE org_keys SET wrapped_dek = ? WHERE org_id = ? AND version = ?`,
+			wrapped, org, version)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		if ev.Action != "" {
+			ev.Phase = "admin"
+			if err := insertAudit(ctx, tx, org, []AuditEvent{ev}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

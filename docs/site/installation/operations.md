@@ -67,6 +67,31 @@ The restore is tested end to end with the real binary (`test/acceptance`:
 `TestRestoreWithTheWrongKeyRefusesToStart`). Do one drill into a scratch
 directory (`--force` is not needed there) before you rely on it.
 
+## Rotating the master key
+
+The master key wraps each organisation's data key (`org_keys`) and derives its
+audit signing key ([ADR 0003](https://github.com/talk2sohail/privoclub/blob/main/docs/adr/0003-secrets-and-authentication.md),
+[ADR 0028](https://github.com/talk2sohail/privoclub/blob/main/docs/adr/0028-audit-signing-key-and-checkpoints.md)).
+Rotate it in two steps without re-encrypting every credential or breaking
+earlier audit blocks:
+
+1. Generate the new 32-byte base64 key (`openssl rand -base64 32`) and back it
+   up in your password manager.
+2. Mount the retiring key at `PRIVO_MASTER_KEY_PREVIOUS_FILE` and put the new
+   key in `PRIVO_MASTER_KEY_FILE`, then restart Privo (or run
+   `privo key rotate` before restarting). On start, Privo re-wraps every local
+   org data key under the new master key (audited as `key.rewrap:v<N>`) and
+   endorses the retiring audit signing key so pre-rotation audit blocks keep
+   verifying. Check logs for `master key rotation complete`.
+3. Remove `PRIVO_MASTER_KEY_PREVIOUS_FILE` and restart Privo. Run
+   `privo audit verify` to confirm the full audit chain verifies under the new
+   key alone.
+
+```sh
+docker exec <container> /privo key rotate      # explicit rotation (also runs automatically on start when PREVIOUS is set)
+docker exec <container> /privo audit verify    # confirm the full chain verifies after retiring the old key
+```
+
 ## Upgrades
 
 A migration runs by itself on the first start of a new image. **Take a backup
