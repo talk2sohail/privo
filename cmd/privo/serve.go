@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,6 +88,9 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	if getenv("PRIVO_MASTER_KEY") != "" {
 		logger.Warn("master key given as PRIVO_MASTER_KEY; prefer PRIVO_MASTER_KEY_FILE: an environment variable stays readable in /proc/<pid>/environ for the life of the process")
 	}
+	if getenv("PRIVO_MASTER_KEY_PREVIOUS") != "" {
+		logger.Warn("previous master key given as PRIVO_MASTER_KEY_PREVIOUS; prefer PRIVO_MASTER_KEY_PREVIOUS_FILE: an environment variable stays readable in /proc/<pid>/environ for the life of the process")
+	}
 	keys, err := vault.LoadKeyProvider(getenv)
 	if err != nil {
 		return err
@@ -110,6 +114,24 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	kr := keyring.New(st, keys)
 	if err := kr.EnsureOrgKey(ctx, org.ID); err != nil {
 		return err
+	}
+	hasDistinctPrev := len(keys.Previous()) > 0 && subtle.ConstantTimeCompare(keys.Current(), keys.Previous()) != 1
+	if len(keys.Previous()) > 0 && !hasDistinctPrev {
+		logger.Warn("PRIVO_MASTER_KEY and PRIVO_MASTER_KEY_PREVIOUS are identical; skipping master key rotation")
+	}
+	if hasDistinctPrev {
+		summary, err := rotateAllOrgs(ctx, st, kr, keys, "system", "system", "serve")
+		if err != nil {
+			return fmt.Errorf("rotating org keys under the new master key: %w", err)
+		}
+		if summary.Rewrapped > 0 || summary.AuditKeyEndorsed {
+			logger.Info("master key rotation complete; you may now remove PRIVO_MASTER_KEY_PREVIOUS_FILE and restart",
+				"orgs", summary.Orgs, "rewrapped", summary.Rewrapped, "already_current", summary.AlreadyCurrent,
+				"skipped_non_local", summary.SkippedNonLocal, "audit_key_endorsed", summary.AuditKeyEndorsed)
+		} else {
+			logger.Warn("PRIVO_MASTER_KEY_PREVIOUS is set, but 0 org keys were re-wrapped and the previous key was never used to sign audit blocks; verify PRIVO_MASTER_KEY and PRIVO_MASTER_KEY_PREVIOUS are not swapped",
+				"orgs", summary.Orgs, "already_current", summary.AlreadyCurrent, "skipped_non_local", summary.SkippedNonLocal)
+		}
 	}
 	// A database restored with the wrong master key would start and then fail on
 	// every credential. Opening the org key once makes that a clear stop.

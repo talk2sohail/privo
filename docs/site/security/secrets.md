@@ -73,37 +73,38 @@ agreed number of which rebuild it (ADR 0013).
 
 ## Changing the master key
 
-A change of master key cannot be completed yet. With the new key in
-`PRIVO_MASTER_KEY_FILE` and the old one in `PRIVO_MASTER_KEY_PREVIOUS_FILE`:
+*Key-encryption key (KEK) rotation arrived in 0.21.0.*
 
-- Privo starts, and opens data keys wrapped with either key, so the change
-  locks no one out;
-- the audit's signing key moves to the new key, which vouches for the old one,
-  so earlier blocks keep verifying.
+With the new key in `PRIVO_MASTER_KEY_FILE` and the retiring key in
+`PRIVO_MASTER_KEY_PREVIOUS_FILE`:
 
-Nothing re-wraps the organisation's data key under the new key yet: the
-command that will do it is planned. Until it exists, the old key still opens
-everything.
-
-!!! warning
-    After a change, keep the old key set as `PRIVO_MASTER_KEY_PREVIOUS_FILE`,
-    and keep it backed up. Without it, Privo does not start and the stored
-    credentials cannot be opened. Change the key only when you must: today a
-    change adds a key to protect and retires none.
+- on start (or via `privo key rotate` offline), Privo re-wraps every
+  organisation's local data key (`org_keys`) under the new master key and
+  records an audited `key.rewrap:v<N>` event;
+- the audit's signing key moves to the new master key, which endorses the
+  retiring signing key in `audit_keys`, so earlier blocks keep verifying;
+- once rotation finishes, you remove `PRIVO_MASTER_KEY_PREVIOUS_FILE` and
+  restart Privo — the old master key is no longer needed to start or to verify
+  the audit chain ([Rotating the master key](../installation/operations.md#rotating-the-master-key)).
 
 ### If the master key leaks
 
-A leaked key opens every credential in any copy of the database, earlier or
-later, because the data key it wraps does not change. It can also sign audit
-blocks: checkpoints you copied outside Privo before the leak still prove what
-came before.
+Rotating the master key re-wraps the organisation's data key (KEK rotation)
+without re-encrypting every credential row under a fresh data key (DEK
+rotation is planned). Therefore, if a leaked master key was exposed **along
+with** any earlier copy or backup of the database, the attacker could already
+unwrap that data key and decrypt credentials even after a KEK rotation. It can
+also sign audit blocks: checkpoints you copied outside Privo before the leak
+still prove what came before.
 
-1. Rotate the credentials themselves, at their providers. Have each person
+1. Rotate the master key immediately so the leaked key can no longer open new
+   database backups or sign future audit blocks.
+2. Rotate the credentials themselves, at their providers. Have each person
    disconnect their accounts, which revokes their grants at the provider, and
    connect again. Replace the shared keys, and have people replace their own
    API keys.
-2. Keep the database and its backups out of reach. Re-keying the data, so the
-   leaked key opens nothing new, needs the planned rotation command.
+3. Keep the database and its backups out of reach. Full DEK re-keying of
+   credential rows is tracked separately.
 
 ## Personal tokens
 

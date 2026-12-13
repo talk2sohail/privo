@@ -258,11 +258,32 @@ type AuditKeyEndorsement struct {
 	EndorsedAt                              time.Time
 }
 
-// AddAuditKeyEndorsement stores an endorsement once.
+// AddAuditKeyEndorsement stores or refreshes an endorsement for (org, key_id, endorsed_by).
 func (s *Store) AddAuditKeyEndorsement(ctx context.Context, org OrgID, e AuditKeyEndorsement) error {
 	_, err := s.w.ExecContext(ctx, `INSERT INTO audit_keys (org_id, key_id, public_key, endorsed_by, signature, endorsed_at) VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT (org_id, key_id, endorsed_by) DO NOTHING`, org, e.KeyID, e.PublicKey, e.EndorsedBy, e.Signature, ts(e.EndorsedAt))
+		ON CONFLICT (org_id, key_id, endorsed_by) DO UPDATE SET
+			public_key = excluded.public_key,
+			signature = excluded.signature,
+			endorsed_at = excluded.endorsed_at`, org, e.KeyID, e.PublicKey, e.EndorsedBy, e.Signature, ts(e.EndorsedAt))
 	return err
+}
+
+// AuditKeySeen reports whether keyID has signed any audit block or prune
+// record, or endorsed another key, for org.
+func (s *Store) AuditKeySeen(ctx context.Context, org OrgID, keyID string) (bool, error) {
+	var seen int
+	err := s.r.QueryRowContext(ctx, `
+		SELECT 1 FROM (
+			SELECT 1 FROM audit_blocks WHERE org_id = ? AND key_id = ?
+			UNION ALL
+			SELECT 1 FROM audit_prunes WHERE org_id = ? AND key_id = ?
+			UNION ALL
+			SELECT 1 FROM audit_keys WHERE org_id = ? AND endorsed_by = ?
+		) LIMIT 1`, org, keyID, org, keyID, org, keyID).Scan(&seen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // AuditKeyEndorsements lists an org's endorsements.

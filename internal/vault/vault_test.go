@@ -193,3 +193,67 @@ func TestLoadKeyProviderUsesTheGivenLookup(t *testing.T) {
 		t.Fatalf("missing key: %v, want an error naming PRIVO_MASTER_KEY_FILE", err)
 	}
 }
+
+func TestLoadKeyProviderFailsClosedOnEmptyFileAndUnsetsPrevious(t *testing.T) {
+	dir := t.TempDir()
+	key, prev := mustKey(t), mustKey(t)
+	kf := filepath.Join(dir, "k")
+	emptyPrev := filepath.Join(dir, "empty")
+	if err := os.WriteFile(kf, []byte(base64.StdEncoding.EncodeToString(key)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(emptyPrev, []byte("   \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// R-06: empty *_FILE must fail closed rather than silently pretending PREVIOUS is unset.
+	vals := map[string]string{"PRIVO_MASTER_KEY_FILE": kf, "PRIVO_MASTER_KEY_PREVIOUS_FILE": emptyPrev}
+	if _, err := LoadKeyProvider(func(k string) string { return vals[k] }); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("empty PRIVO_MASTER_KEY_PREVIOUS_FILE: err = %v, want empty error", err)
+	}
+	// R-07: LoadEnvKeyProvider must unset PRIVO_MASTER_KEY_PREVIOUS from the process environment.
+	t.Setenv("PRIVO_MASTER_KEY_FILE", "")
+	t.Setenv("PRIVO_MASTER_KEY_PREVIOUS_FILE", "")
+	t.Setenv("PRIVO_MASTER_KEY", base64.StdEncoding.EncodeToString(key))
+	t.Setenv("PRIVO_MASTER_KEY_PREVIOUS", base64.StdEncoding.EncodeToString(prev))
+	if _, err := LoadEnvKeyProvider(); err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("PRIVO_MASTER_KEY") != "" || os.Getenv("PRIVO_MASTER_KEY_PREVIOUS") != "" {
+		t.Fatal("LoadEnvKeyProvider left master key env vars in process environment")
+	}
+}
+
+// FuzzOpenAndUnwrapDEK ensures untrusted or DB-tampered ciphertexts and bindings
+// never panic and never open with ErrDecrypt bypassed.
+func FuzzOpenAndUnwrapDEK(f *testing.F) {
+	kek := bytes.Repeat([]byte{0x11}, KeySize)
+	dek := bytes.Repeat([]byte{0x22}, KeySize)
+	wrapped, _ := WrapDEK(kek, dek, "org-seed", 1)
+	sealed, _ := Seal(dek, []byte("secret-payload"), Binding{
+		OrgID: "org-seed", CredentialID: "cred-1", OwnerID: "u1", ServerID: "s1", Purpose: "env", KeyVersion: 1, RowVersion: 1,
+	})
+	f.Add(wrapped, "org-seed", uint32(1))
+	f.Add(sealed, "org-seed", uint32(1))
+	f.Add([]byte{}, "", uint32(0))
+	f.Add([]byte{1, 2, 3}, "org-other", uint32(99))
+	f.Add(bytes.Repeat([]byte{0xff}, 128), "org\x00injected", uint32(2))
+
+	f.Fuzz(func(t *testing.T, data []byte, org string, ver uint32) {
+		if got, err := UnwrapDEK(kek, data, org, ver); err == nil {
+			if len(got) != KeySize {
+				t.Fatalf("UnwrapDEK returned %d bytes, want %d", len(got), KeySize)
+			}
+			// Only a ciphertext sealed for the seeded org + version may open to dek.
+			if org != "org-seed" || ver != 1 || !bytes.Equal(got, dek) {
+				t.Fatalf("unexpected UnwrapDEK success for org=%q ver=%d", org, ver)
+			}
+		}
+		if pt, err := Open(dek, data, Binding{
+			OrgID: org, CredentialID: "cred-1", OwnerID: "u1", ServerID: "s1", Purpose: "env", KeyVersion: ver, RowVersion: 1,
+		}); err == nil {
+			if org != "org-seed" || ver != 1 || string(pt) != "secret-payload" {
+				t.Fatalf("unexpected Open success for org=%q ver=%d", org, ver)
+			}
+		}
+	})
+}

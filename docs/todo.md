@@ -2075,3 +2075,47 @@ deliberate: they show how Privo is checked.
   protection, Dependabot alerts; a ruleset on `main` (pull request and the
   CI checks required, no force push)
 - [ ] Distribution and deployment for any team: ADR 0030
+
+## Boundary 6. Master key rotation (KEK re-wrap & audit endorsement)
+Status: In progress (PR #94)
+
+Goal: operators can rotate the self-hosted master key (`PRIVO_MASTER_KEY_FILE`)
+and retire the previous key (`PRIVO_MASTER_KEY_PREVIOUS_FILE`) without locking
+out stored credentials or breaking tamper-evident audit verification (ADR 0003,
+ADR 0028).
+
+Acceptance:
+1. `Keyring.RewrapLocal` re-wraps every local `org_keys` version wrapped under
+   `Previous()` so it is wrapped under `Current()`, preserving underlying DEK
+   bytes and version, recording an audited `key.rewrap:v<N>` event in the same
+   transaction, and leaving non-local (KMS) rows untouched (enforced in both
+   Go and SQL `AND provider = 'local'`).
+2. `privo serve` runs `RewrapLocal` and `sealer.Endorse` synchronously on
+   startup whenever a distinct `PRIVO_MASTER_KEY_PREVIOUS[_FILE]` is set;
+   operators can then remove the retiring key and restart cleanly.
+3. `privo key rotate` performs the same rotation across all organisations in an
+   existing database (both offline and online while `privo serve` runs), fails
+   closed on missing databases (without creating `privo.db`) and on identical
+   `CURRENT == PREVIOUS` keys, and prints a JSON summary.
+4. Multi-hop rotations (Key A -> Key B -> Key C) preserve all encrypted secret
+   classes (server credentials, encrypted audit payloads, tokens) and keep
+   pre-rotation audit blocks verifiable with only Key C via transitive
+   endorsement.
+
+Threat note (Boundary 6 — Cryptographic & Secrets Storage):
+| Attacker Position | Attack Vector | Defense / Invariant | Named Test | Residual Risk |
+|---|---|---|---|---|
+| DB-write-only attacker (no master key) | Swap `wrapped_dek` between orgs or versions to decrypt another tenant's secrets | AES-256-GCM AAD binds `org_id` + `version` (`dekAAD`); SQL `WHERE org_id = ? AND version = ? AND provider = 'local'` scopes every write | `TestRewrapLocalCrossTenantIsolationAndSwapRejection`, `FuzzOpenAndUnwrapDEK` | Compromising the active master key itself compromises all orgs wrapped under it (mitigated in HA/Cloud by KMS per-org KEKs) |
+| DB-write-only attacker | Roll back `org_keys.wrapped_dek` to pre-rotation ciphertext after key retirement | After `PRIVO_MASTER_KEY_PREVIOUS` is removed, `serve` fails closed at startup when unwrapping `org_keys` | `TestMasterKeyRotationRollbackAndTamperFailClosed` | Rollback during the brief overlap window while `PREVIOUS` is still configured is accepted until retirement |
+| DB-write-only attacker | Forge or delete `audit_keys` endorsements to hide tampered pre-rotation blocks | `audit.Verify` validates Ed25519 endorsement signatures transitively from trusted keys; missing or altered endorsements fail closed | `TestKeyRotateMultiHopEndorsementAndTamperDetection`, `TestMasterKeyRotationRollbackAndTamperFailClosed` | External checkpoints remain needed to detect whole-tail truncation by a holder of the current master key (ADR 0028) |
+| Operator misconfiguration | Point `privo key rotate` at wrong/empty `PRIVO_DATA_DIR`, pass `CURRENT == PREVIOUS`, or pass wrong `PREVIOUS` | Fails closed before `store.Open` (no stray `privo.db` created), rejects `CURRENT == PREVIOUS` in constant time, rejects unreadable DEKs | `TestKeyRotateFailsClosedOnMissingDBAndIdenticalKeys`, `TestRewrapLocalFailsWithoutPreviousKey` | Operator swapping `CURRENT` and `PREVIOUS` leaves keys wrapped under old key; JSON reports `rewrapped: 0` |
+| Crash / partial execution | Process dies after re-wrapping org 1 / v1 but before org 2 / v2 or before `sealer.Endorse` | Re-running `privo key rotate` or restarting `serve` is idempotent: skips already-current versions without rewriting them, finishes remaining keys, and writes missing endorsements | `TestRewrapLocalPartialStateAndSQLNonLocalGuard`, `TestKeyRotateCrashRecoveryAndSecretHygiene` | None |
+| Concurrent traffic / race | `privo key rotate` runs online while `privo serve` handles `/mcp` calls and seals audit blocks | `OpenShared` + SQLite `BEGIN IMMEDIATE` + `busy_timeout(5000)` + mutex-protected DEK cache prevent `SQLITE_BUSY` and data races | `TestRewrapLocalConcurrentWithReadsUnderRace`, `TestMasterKeyRotationOnlineConcurrentWithLiveTraffic` | None |
+| Log / CLI observer | Scrape stdout, stderr, process logs, errors, or audit rows for KEK/DEK bytes during rotation or failures | `vault.ErrDecrypt` is opaque; neither raw, base64, nor hex KEK/DEK values ever enter errors, logs, CLI output, or audit rows | `TestRewrapLocalDoesNotLeakKeyMaterialInErrorsOrAudit`, `TestKeyRotateCrashRecoveryAndSecretHygiene`, `TestMasterKeyRotationMultiHopAndAllSecretClasses` | Process memory dump while running can still read cached DEKs (bounded by 5-minute TTL) |
+
+### Tasks
+- [x] `Store.ListOrgs`, `Store.ListOrgKeys`, and transactional audited `Store.UpdateOrgKeyWrappedDEK` (local-only guard)
+- [x] `Keyring.RewrapLocal` + startup rotation in `cmd/privo/serve.go` + `privo key rotate` CLI in `cmd/privo/key.go`
+- [x] Adversarial, multi-hop, crash-recovery, online-concurrency, fuzz, and secret-hygiene tests
+- [x] Docs updated (`docs/site/installation/operations.md`, `docs/site/installation/coolify.md`, `docs/site/security/secrets.md`, `docs/adr/0003-secrets-and-authentication.md`)
+- [x] Independent security review report in `docs/reviews/2026-12-13-boundary-6-key-rotation-security-review.md` (0 Critical, 1 High, 3 Medium, 2 Low, 2 Info — all fixed with regression tests)

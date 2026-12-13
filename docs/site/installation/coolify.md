@@ -38,7 +38,11 @@ PRIVO_BACKUP_INTERVAL=24h
 !!! warning "Back up the master key"
     Save `/run/secrets/privo_master_key` in your password manager. Without it,
     stored credentials in `/data` and backups cannot be read. To rotate it
-    later, mount the retiring key at `PRIVO_MASTER_KEY_PREVIOUS_FILE` first.
+    later, follow [Rotating the master key](operations.md#rotating-the-master-key):
+    mount the retiring key at `PRIVO_MASTER_KEY_PREVIOUS_FILE` alongside the new
+    `PRIVO_MASTER_KEY_FILE`, deploy once (Privo re-wraps every org data key and
+    endorses the retiring audit key at start), then remove
+    `PRIVO_MASTER_KEY_PREVIOUS_FILE` and deploy again.
 
 Secrets are files because an environment variable stays readable in
 `/proc/<pid>/environ` while the process runs. To move an existing install off
