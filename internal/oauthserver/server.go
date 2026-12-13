@@ -93,6 +93,10 @@ type Options struct {
 	// on registrations per address counts the client, not the proxy (review
 	// of 2026-11-15, S-01).
 	TrustedProxies []netip.Prefix
+	// PublicRateLimitRPS caps per-address requests per second on /oauth/token,
+	// /oauth/revoke, and /oauth/register. Non-positive defaults to 20 RPS
+	// (fail closed).
+	PublicRateLimitRPS int
 	// OnReject is called when a request is rate limited at the OAuth edge.
 	OnReject func(reason string)
 	Logger   *slog.Logger
@@ -151,12 +155,16 @@ func New(ctx context.Context, o Options) (*Server, error) {
 			*d.v = d.def
 		}
 	}
+	pubRPS := o.PublicRateLimitRPS
+	if pubRPS <= 0 {
+		pubRPS = 20
+	}
 	s := &Server{
 		o:        o,
 		resource: o.Issuer + "/mcp",
 		log:      o.Logger,
 		regs:     map[string][]time.Time{},
-		ipLim:    limit.NewGCRA(20, 60, o.Now),
+		ipLim:    limit.NewGCRA(float64(pubRPS), max(3*pubRPS, 10), o.Now),
 	}
 	secret, err := s.signingKey(ctx)
 	if err != nil {
@@ -453,6 +461,9 @@ func writeOAuthError(w http.ResponseWriter, status int, code, description string
 
 func (s *Server) allowAddress(w http.ResponseWriter, r *http.Request) bool {
 	key := clientip.Key(clientip.From(r, s.o.TrustedProxies))
+	if key == "" {
+		key = "unknown"
+	}
 	if ok, wait := s.ipLim.Allow(key); !ok {
 		if s.o.OnReject != nil {
 			s.o.OnReject("rate_limit")
@@ -643,6 +654,9 @@ func (s *Server) allowRegistration(addr string) bool {
 }
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAddress(w, r) {
+		return
+	}
 	fail := func(status int, code, description string) { writeOAuthError(w, status, code, description) }
 	var in registration
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
@@ -671,6 +685,9 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.allowRegistration(clientip.Key(clientip.From(r, s.o.TrustedProxies))) {
+		if s.o.OnReject != nil {
+			s.o.OnReject("rate_limit")
+		}
 		w.Header().Set("Retry-After", "3600")
 		fail(http.StatusTooManyRequests, "too_many_requests", "Too many clients were registered from this address. Try again later.")
 		return

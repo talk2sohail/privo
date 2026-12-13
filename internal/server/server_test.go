@@ -223,6 +223,9 @@ func TestMaxInFlightSheddingExemptsHealth(t *testing.T) {
 	if code, _ := get(t, base+"/readyz"); code != http.StatusOK {
 		t.Fatalf("/readyz while full = %d, want 200", code)
 	}
+	if code, _ := get(t, base+"/version"); code != http.StatusOK {
+		t.Fatalf("/version while full = %d, want 200", code)
+	}
 
 	close(release)
 	if code := <-firstDone; code != http.StatusOK {

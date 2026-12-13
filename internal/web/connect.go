@@ -81,7 +81,7 @@ func (s *Server) inviteRedeemPage(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) invitePage(w http.ResponseWriter, r *http.Request) {
-	if !s.allowPublicIP(w, r) || !s.form(w, r) {
+	if !s.checkOrigin(w, r) || !s.allowPublicIP(w, r) || !s.form(w, r) {
 		return
 	}
 	token := strings.TrimSpace(r.PostForm.Get("token"))

@@ -10,7 +10,9 @@
     return;
   }
   if (window.history && window.history.replaceState) {
-    window.history.replaceState(null, "", window.location.pathname);
+    try {
+      window.history.replaceState(null, "", window.location.pathname);
+    } catch (_) {}
   }
   var input = document.getElementById("redeem-token");
   var form = document.getElementById("redeem-form");

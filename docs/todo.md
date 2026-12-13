@@ -2075,3 +2075,50 @@ deliberate: they show how Privo is checked.
   protection, Dependabot alerts; a ruleset on `main` (pull request and the
   CI checks required, no force push)
 - [ ] Distribution and deployment for any team: ADR 0030
+
+## Boundary 1. Edge & reverse-proxy hardening
+Status: In progress (PR #92)
+
+Goal: harden the public HTTP edge (`/mcp`, `/admin/*`, `/oauth/*`) against
+oversized request bodies, rate/concurrency floods, reverse-proxy SSE buffering,
+missing transport security headers, and setup/invite token leakage into proxy
+logs and browser history.
+
+Acceptance:
+1. `/mcp` enforces a strict 2 MiB HTTP body cap (`http.MaxBytesReader` + fast
+   `Content-Length` check) returning HTTP 413 before authentication/decoding,
+   sets `X-Accel-Buffering: no`, and preserves SSE `http.Flusher` streaming.
+2. `internal/limit` provides an `O(log N)` min-heap bounded GCRA rate limiter
+   (10,000-key cap preserving active high-rate abusers under key-spray floods),
+   global in-flight 503 shedding (`PRIVO_MAX_INFLIGHT`, exempting `/livez`,
+   `/readyz`, `/version`), per-token/per-user `/mcp` 429 rate limiting and
+   per-caller in-flight caps (`PRIVO_RATE_LIMIT_RPS`), and per-IP rate limiting
+   on public auth/OAuth routes (respecting `PRIVO_TRUSTED_PROXIES` and IPv6
+   `/64` prefixes), counted in `privo_http_rejected_total`.
+3. Every response sets `X-Content-Type-Options: nosniff`; HTTPS deployments
+   set `Strict-Transport-Security: max-age=31536000` and log a startup warning
+   when `PRIVO_TRUSTED_PROXIES` is unset.
+4. Setup and invite links carry one-time tokens in the URL `#fragment`
+   (`/admin/setup#<token>`, `/admin/invite#<token>`) and redeem via
+   same-origin `POST` (`redeem.js` + manual fallback); legacy
+   `GET /admin/setup/{token}` and `GET /admin/invite/{token}` return 404.
+5. `privo-probe` (`e2e`) includes scenario `11-edge-boundary-hardening` for
+   both `smoke` and `release` profiles.
+
+Threat note (Boundary 1 — Public Edge & Reverse Proxy):
+| Attacker Position | Attack Vector | Defense / Invariant | Named Test | Residual Risk |
+|---|---|---|---|---|
+| Unauthenticated internet | Oversized `/mcp` POST (fixed `Content-Length` or `Transfer-Encoding: chunked`) to OOM gateway or burn auth/DB work | `edgeWrap` rejects > 2 MiB with 413 before bearer auth; `http.MaxBytesReader` stops reading near cap | `TestEdgeBodyLimitAndUnbufferedHeader`, `TestEdgeChunkedBodyCapAndSSEFlushIntegrity`, `TestEdgeBoundaryHardening`, `TestEdgeChunkedOversizedAndGlobalInFlightShedding` | Slowloris header stalls bounded by `ReadHeaderTimeout: 10s`; full-body slowloris on valid small POSTs relies on reverse proxy timeouts |
+| Unauthenticated internet | Key-spray / IP-flood DoS to exhaust heap memory, lock CPU in `O(N)` eviction, or evict active abusers | Min-heap GCRA caps table at `DefaultMaxKeys` (10,000) with `O(log N)` eviction ordered by earliest TAT; active abusers (higher TAT) stay tracked | `TestGCRAEvictionCapsMemory`, `TestGCRAMinHeapFloodPreservesActiveAbuserAndStaysBounded`, `TestGCRAConcurrentFloodUnderRace` | Distributed botnet exceeding 10,000 simultaneous active IPs per window needs edge/WAF rate limiting |
+| Unauthenticated internet | Spoof `X-Forwarded-For` without trusted proxies, prepend forged IPs behind a proxy, send an XFF header bomb, or rotate IPv6 hosts in one `/64` | `clientip.From` ignores XFF for untrusted peers, scans right-to-left with zero-split `LastIndexByte`, and `clientip.Key` collapses IPv6 to `/64` | `TestFromXFFHeaderBombStaysBounded`, `FuzzClientIPFrom`, `TestPublicAuthRateLimitDefeatsSpoofedXFFAndIPv6Slash64Rotation` | Misconfigured `PRIVO_TRUSTED_PROXIES` trusting `0.0.0.0/0` lets any caller spoof XFF (documented as unsafe) |
+| Authenticated malicious / runaway AI client | Saturate worker slots or hammer `/mcp` to starve other users/orgs | Global `PRIVO_MAX_INFLIGHT` sheds excess with 503 (keeping `/livez`, `/readyz`, `/version` 200); per-token/per-user GCRA + per-caller in-flight cap return 429 | `TestMaxInFlightSheddingExemptsHealth`, `TestEdgeRateLimitPerTokenAndPerUser`, `TestEdgePerUserMultiTokenLimitsAndStage2FailClosed`, `TestEdgePerCallerInFlightCap`, `TestEdgeChunkedOversizedAndGlobalInFlightShedding` | Single-node in-memory counters do not share state across multiple replicas (HA requires proxy/Redis rate limits) |
+| Proxy / log / browser-history observer | Steal one-time setup or invite token from proxy access logs, `Referer` headers, or browser history | Tokens travel only in `#fragment` (never transmitted in HTTP requests), stripped via `history.replaceState`, redeemed via same-origin POST; legacy path routes 404 | `TestRedeemFragmentSecurityCSRFOracleXSSAndSecretHygiene`, `TestEdgeChunkedOversizedAndGlobalInFlightShedding` | Browser extensions with page access can still read `window.location.hash` before `replaceState` runs |
+| Cross-site attacker (browser) | CSRF `POST /admin/setup` or `/admin/invite`, inject XSS via crafted `#fragment`, or enumerate valid/expired tokens | Same-origin `Origin` + `Sec-Fetch-Site` check rejects cross-site POSTs (403); `script-src 'self'` blocks inline scripts; all invalid/expired/used tokens return identical 404 body | `TestRedeemFragmentSecurityCSRFOracleXSSAndSecretHygiene` | None |
+
+### Tasks
+- [x] `internal/limit`: `O(log N)` min-heap GCRA, global `InFlight`, `KeyedInFlight`
+- [x] `internal/clientip`: zero-alloc right-to-left XFF scan + `FuzzClientIPFrom`
+- [x] `internal/gateway/edge.go`, `internal/server/server.go`, `internal/web/`, `internal/oauthserver/`, `internal/config/`, `internal/telemetry/`
+- [x] `e2e/src/scenarios/11-edge-boundary-hardening.ts` + `.github/PULL_REQUEST_TEMPLATE.md`
+- [x] Adversarial, fuzz, and real-binary acceptance tests
+- [x] Independent security review report in `docs/reviews/2026-12-13-boundary-1-edge-hardening-security-review.md` (0 Critical, 0 High, 2 Medium, 4 Low, 3 Info — all actionable findings fixed with regression tests)

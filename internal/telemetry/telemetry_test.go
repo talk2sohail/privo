@@ -275,6 +275,10 @@ func TestMetricsText(t *testing.T) {
 	// 20 s waiting for a person, 6 ms of work: in the 0.01 bucket (T-10).
 	m.ObserveCall(store.CallStat{Server: "linear", Method: "tools/call", Outcome: store.OutcomeOK, TotalUS: 20_006_000, WaitUS: 20_000_000})
 	m.AddAuditLost(3)
+	m.AddRejected("rate_limit")
+	m.AddRejected("rate_limit")
+	m.AddRejected("inflight")
+	m.AddRejected("body_too_large")
 	var b strings.Builder
 	m.Write(&b)
 	out := b.String()
@@ -290,6 +294,9 @@ func TestMetricsText(t *testing.T) {
 		`privo_mcp_call_duration_seconds_bucket{server="linear",method="tools/call",le="0.01"} 1`,
 		"privo_audit_events_lost_total 3\n",
 		"privo_telemetry_dropped_total 0\n",
+		`privo_http_rejected_total{reason="rate_limit"} 2`,
+		`privo_http_rejected_total{reason="inflight"} 1`,
+		`privo_http_rejected_total{reason="body_too_large"} 1`,
 		"# TYPE privo_mcp_call_duration_seconds histogram\n",
 		"privo_build_info{version=",
 	} {

@@ -73,6 +73,9 @@ func (s *Server) authorizeFailed(w http.ResponseWriter, e *oauthserver.AuthError
 // authorizePage is GET /oauth/authorize: with parameters it is a client's
 // request; without, it is the person coming back from signing in.
 func (s *Server) authorizePage(w http.ResponseWriter, r *http.Request) {
+	if !s.allowPublicIP(w, r) {
+		return
+	}
 	raw, fromCookie := r.URL.RawQuery, false
 	if raw == "" {
 		c, err := r.Cookie(s.authzCookie)

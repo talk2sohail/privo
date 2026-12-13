@@ -1,5 +1,5 @@
 /* Privo Design System — Shared base stylesheet for server-rendered gateway pages
-   (/admin/signin, /admin/setup/*, /admin/invite/*, /connect/*, /oauth/authorize)
+   (/admin/signin, /admin/setup, /admin/invite, /connect/*, /oauth/authorize)
    and the embedded Admin UI (web/). Uses tokens from ./tokens.css (design/tokens.css). */
 
 /* ---------- self-hosted fonts ---------- */

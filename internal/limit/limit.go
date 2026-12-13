@@ -1,12 +1,14 @@
 // Package limit enforces in-memory rate limits (GCRA) and in-flight caps
 // (ADR 0001 stage 2, ADR 0010).
 //
-// Memory is strictly bounded: keys beyond the table cap evict expired entries
-// first and the oldest arrival time if still full, so an attacker sending
-// distinct keys cannot exhaust heap memory.
+// Memory is strictly bounded with an O(log N) min-heap keyed by theoretical
+// arrival time (TAT): when full, expired entries are popped first and the
+// earliest-expiring entry is evicted if still at capacity, keeping active
+// high-rate abusers tracked while bounding both heap memory and per-request CPU.
 package limit
 
 import (
+	"container/heap"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,40 @@ import (
 
 // DefaultMaxKeys bounds the number of tracked keys in a GCRA table.
 const DefaultMaxKeys = 10000
+
+// maxExpiredBatch caps how many expired entries are popped per insertion so
+// worst-case insertion latency stays O(log N) even after a massive idle period.
+const maxExpiredBatch = 8
+
+type gcraEntry struct {
+	key   string
+	tat   time.Time
+	index int
+}
+
+type gcraHeap []*gcraEntry
+
+func (h gcraHeap) Len() int           { return len(h) }
+func (h gcraHeap) Less(i, j int) bool { return h[i].tat.Before(h[j].tat) }
+func (h gcraHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+func (h *gcraHeap) Push(x any) {
+	e := x.(*gcraEntry)
+	e.index = len(*h)
+	*h = append(*h, e)
+}
+func (h *gcraHeap) Pop() any {
+	old := *h
+	n := len(old)
+	e := old[n-1]
+	old[n-1] = nil
+	e.index = -1
+	*h = old[:n-1]
+	return e
+}
 
 // GCRA implements the Generic Cell Rate Algorithm (leaky bucket as a meter)
 // per key. Zero value is unusable; construct with NewGCRA.
@@ -25,15 +61,16 @@ type GCRA struct {
 	maxKeys int
 	now     func() time.Time
 
-	mu  sync.Mutex
-	tat map[string]time.Time
+	mu      sync.Mutex
+	entries map[string]*gcraEntry
+	order   gcraHeap
 }
 
 // NewGCRA returns a per-key GCRA rate limiter allowing rps sustained requests
-// per second with an instantaneous burst of burst requests. A non-positive rps
-// returns nil (unlimited).
+// per second with an instantaneous burst of burst requests. Non-positive, NaN,
+// or infinite rps returns nil (unlimited).
 func NewGCRA(rps float64, burst int, now func() time.Time) *GCRA {
-	if rps <= 0 {
+	if math.IsNaN(rps) || math.IsInf(rps, 0) || rps <= 0 {
 		return nil
 	}
 	if burst < 1 {
@@ -42,17 +79,31 @@ func NewGCRA(rps float64, burst int, now func() time.Time) *GCRA {
 	if now == nil {
 		now = time.Now
 	}
-	period := time.Duration(float64(time.Second) / rps)
-	if period <= 0 {
+	const maxPeriod = 24 * time.Hour
+	periodF := float64(time.Second) / rps
+	var period time.Duration
+	switch {
+	case math.IsNaN(periodF) || math.IsInf(periodF, 0) || periodF >= float64(maxPeriod):
+		period = maxPeriod
+	case periodF < 1:
 		period = time.Nanosecond
+	default:
+		period = time.Duration(periodF)
+	}
+	burstSteps := int64(burst - 1)
+	var burstDur time.Duration
+	if burstSteps > 0 && burstSteps > math.MaxInt64/int64(period) {
+		burstDur = time.Duration(math.MaxInt64)
+	} else {
+		burstDur = time.Duration(burstSteps) * period
 	}
 	return &GCRA{
 		rate:    rps,
 		period:  period,
-		burst:   time.Duration(burst-1) * period,
+		burst:   burstDur,
 		maxKeys: DefaultMaxKeys,
 		now:     now,
-		tat:     map[string]time.Time{},
+		entries: map[string]*gcraEntry{},
 	}
 }
 
@@ -68,42 +119,56 @@ func (g *GCRA) Allow(key string) (allowed bool, retryAfter time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	tat, ok := g.tat[key]
-	if !ok || tat.Before(now) {
-		tat = now
+	entry, ok := g.entries[key]
+	tat := now
+	if ok && entry.tat.After(now) {
+		tat = entry.tat
 	}
 	allowAt := tat.Add(-g.burst)
 	if now.Before(allowAt) {
 		return false, allowAt.Sub(now)
 	}
-	if !ok && len(g.tat) >= g.maxKeys {
+	nextTAT := tat.Add(g.period)
+	if ok {
+		entry.tat = nextTAT
+		heap.Fix(&g.order, entry.index)
+		return true, 0
+	}
+	if len(g.entries) >= g.maxKeys {
 		g.evictLocked(now)
 	}
-	g.tat[key] = tat.Add(g.period)
+	e := &gcraEntry{key: key, tat: nextTAT}
+	g.entries[key] = e
+	heap.Push(&g.order, e)
 	return true, 0
 }
 
-func (g *GCRA) evictLocked(now time.Time) {
-	for k, t := range g.tat {
-		if !t.After(now) {
-			delete(g.tat, k)
-		}
+// Len returns the number of currently tracked keys.
+func (g *GCRA) Len() int {
+	if g == nil {
+		return 0
 	}
-	if len(g.tat) < g.maxKeys {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.entries)
+}
+
+func (g *GCRA) evictLocked(now time.Time) {
+	// Pop up to maxExpiredBatch expired entries in O(log N) each.
+	for range maxExpiredBatch {
+		if len(g.order) == 0 || g.order[0].tat.After(now) {
+			break
+		}
+		e := heap.Pop(&g.order).(*gcraEntry)
+		delete(g.entries, e.key)
+	}
+	if len(g.entries) < g.maxKeys || len(g.order) == 0 {
 		return
 	}
-	// Still full under active flood: drop the earliest-expiring entry.
-	var oldestKey string
-	var oldest time.Time
-	first := true
-	for k, t := range g.tat {
-		if first || t.Before(oldest) {
-			oldestKey, oldest, first = k, t, false
-		}
-	}
-	if !first {
-		delete(g.tat, oldestKey)
-	}
+	// Still full under active flood: pop the single earliest-expiring entry
+	// in O(log N), preserving active abusers whose TAT is further in the future.
+	e := heap.Pop(&g.order).(*gcraEntry)
+	delete(g.entries, e.key)
 }
 
 // RetryAfterSeconds formats d as a positive whole-second value suitable for

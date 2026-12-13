@@ -338,9 +338,12 @@ func (s *Server) redeemWrap(h http.HandlerFunc) http.Handler {
 }
 
 // allowPublicIP enforces per-address rate limiting on unauthenticated auth
-// routes (setup/invite redemption, sign-in start and callback).
+// routes (setup/invite redemption, sign-in start/callback, /oauth/authorize).
 func (s *Server) allowPublicIP(w http.ResponseWriter, r *http.Request) bool {
 	key := clientip.Key(clientip.From(r, s.o.TrustedProxies))
+	if key == "" {
+		key = "unknown"
+	}
 	if ok, wait := s.ipLim.Allow(key); !ok {
 		if s.o.OnReject != nil {
 			s.o.OnReject("rate_limit")
@@ -560,19 +563,34 @@ func view(u store.User) *userView {
 }
 
 // sameOrigin accepts a request that comes from this site's own pages. The
-// expected origin is the configured public URL, never the Host header.
+// expected origin is the configured public URL, never the Host header. Any
+// explicit Sec-Fetch-Site value other than same-origin is rejected even if
+// Origin is present.
 func (s *Server) sameOrigin(r *http.Request) bool {
+	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" {
+		return false
+	}
 	if o := r.Header.Get("Origin"); o != "" {
 		return o == s.origin
 	}
 	return r.Header.Get("Sec-Fetch-Site") == "same-origin"
 }
 
+// checkOrigin verifies sameOrigin and writes 403 when it fails. Calling it
+// before allowPublicIP on browser POST handlers keeps cross-origin attacker
+// pages from consuming a victim's per-IP rate-limit budget (E-06).
+func (s *Server) checkOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if !s.sameOrigin(r) {
+		s.message(w, http.StatusForbidden, "Request refused", "This request did not come from Privo’s own pages.")
+		return false
+	}
+	return true
+}
+
 // form runs the checks every POST needs before it reads anything: the origin
 // and a bounded, parsed body. It answers and returns false when one fails.
 func (s *Server) form(w http.ResponseWriter, r *http.Request) bool {
-	if !s.sameOrigin(r) {
-		s.message(w, http.StatusForbidden, "Request refused", "This request did not come from Privo’s own pages.")
+	if !s.checkOrigin(w, r) {
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxFormBytes)

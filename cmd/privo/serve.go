@@ -87,9 +87,7 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	if getenv("PRIVO_MASTER_KEY") != "" {
 		logger.Warn("master key given as PRIVO_MASTER_KEY; prefer PRIVO_MASTER_KEY_FILE: an environment variable stays readable in /proc/<pid>/environ for the life of the process")
 	}
-	if cfg.PublicURL != nil && cfg.PublicURL.Scheme == "https" && len(cfg.TrustedProxies) == 0 {
-		logger.Warn("PRIVO_PUBLIC_URL uses https but PRIVO_TRUSTED_PROXIES is empty; per-IP rate limits will count the reverse proxy address instead of clients")
-	}
+	warnHTTPSWithoutTrustedProxies(cfg, logger)
 	keys, err := vault.LoadKeyProvider(getenv)
 	if err != nil {
 		return err
@@ -231,6 +229,10 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 		api.PublicURL = cfg.PublicURL
 	}
 
+	// Public unauthenticated auth/OAuth endpoints always fail closed on per-IP
+	// rate limiting even when PRIVO_RATE_LIMIT_RPS=0 disables /mcp per-caller limits.
+	publicRPS := publicAuthRateLimitRPS(cfg.RateLimitRPS)
+
 	// Privo's own authorization server (ADR 0022): AI clients sign in to the
 	// gateway. On only when it is switched on and web sign-in is set up,
 	// because a person signs in to allow a client.
@@ -242,7 +244,7 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 		clients := &oauthserver.Clients{Org: org.ID, Store: st, Policy: webCfg.OAuthClients, HTTP: oauthserver.NewDocumentClient(egress.Policy{})}
 		authServer, err = oauthserver.New(ctx, oauthserver.Options{Org: org.ID, Store: st, Keys: kr, Audit: aw, Clients: clients,
 			Issuer: strings.TrimSuffix(cfg.PublicURL.String(), "/"), Registration: webCfg.OAuthRegistration,
-			TrustedProxies: cfg.TrustedProxies, OnReject: metrics.AddRejected, Logger: logger})
+			TrustedProxies: cfg.TrustedProxies, PublicRateLimitRPS: publicRPS, OnReject: metrics.AddRejected, Logger: logger})
 		if err != nil {
 			return err
 		}
@@ -418,12 +420,25 @@ func pruneEvery(ctx context.Context, every time.Duration, logger *slog.Logger, w
 	}
 }
 
+func warnHTTPSWithoutTrustedProxies(cfg config.Config, logger *slog.Logger) {
+	if cfg.PublicURL != nil && cfg.PublicURL.Scheme == "https" && len(cfg.TrustedProxies) == 0 {
+		logger.Warn("PRIVO_PUBLIC_URL uses https but PRIVO_TRUSTED_PROXIES is empty; per-IP rate limits will count the reverse proxy address instead of clients")
+	}
+}
+
+func publicAuthRateLimitRPS(configured int) int {
+	if configured <= 0 {
+		return config.DefaultRateLimitRPS
+	}
+	return configured
+}
+
 // adminSite builds the admin website (ADR 0016). With anything missing it is
 // still returned, off: it answers 503 and says which settings to add.
 func adminSite(webCfg config.Web, cfg config.Config, policy egress.Policy, st *store.Store, org store.OrgID, aw *audit.Writer, logger *slog.Logger, conn siteConnections) *web.Server {
 	opts := web.Options{Store: st, Org: org, Audit: aw, Logger: logger, PublicURL: cfg.PublicURL, App: webapp.Dist(),
 		IdleTimeout: webCfg.IdleTimeout, MaxAge: webCfg.MaxAge, Missing: webCfg.Missing(cfg.PublicURL),
-		TrustedProxies: cfg.TrustedProxies, PublicRateLimitRPS: cfg.RateLimitRPS, OnReject: conn.onReject}
+		TrustedProxies: cfg.TrustedProxies, PublicRateLimitRPS: publicAuthRateLimitRPS(cfg.RateLimitRPS), OnReject: conn.onReject}
 	if conn.grants != nil && conn.oauth != nil && conn.upstream != nil {
 		opts.Grants, opts.OAuth, opts.Upstream = conn.grants, conn.oauth, conn.upstream
 	}

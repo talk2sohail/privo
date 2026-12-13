@@ -36,7 +36,7 @@ func (s *Server) setupRedeemPage(w http.ResponseWriter, _ *http.Request) {
 // setupPage shows the confirmation page for a setup token sent in the POST
 // body (never in the URL path). It never writes anything.
 func (s *Server) setupPage(w http.ResponseWriter, r *http.Request) {
-	if !s.allowPublicIP(w, r) || !s.form(w, r) {
+	if !s.checkOrigin(w, r) || !s.allowPublicIP(w, r) || !s.form(w, r) {
 		return
 	}
 	token := strings.TrimSpace(r.PostForm.Get("token"))
@@ -60,7 +60,7 @@ func (s *Server) setupPage(w http.ResponseWriter, r *http.Request) {
 // from posting it. Neither stops a script, so start writes nothing: the
 // sign-in in flight goes into a sealed cookie (ADR 0016 amendment 1).
 func (s *Server) start(w http.ResponseWriter, r *http.Request) {
-	if !s.allowPublicIP(w, r) || !s.form(w, r) {
+	if !s.checkOrigin(w, r) || !s.allowPublicIP(w, r) || !s.form(w, r) {
 		return
 	}
 	in := signIn{Purpose: purposeSignIn}

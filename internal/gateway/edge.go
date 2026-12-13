@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 
@@ -51,6 +52,9 @@ func (g *Gateway) edgeWrap(next http.Handler) http.Handler {
 		r.Body = tr
 		tw := &maxBytesResponseWriter{ResponseWriter: w, track: tr, onTooLarge: func() { g.reject("body_too_large") }}
 		next.ServeHTTP(tw, r)
+		if tr.tooLarge.Load() && !tw.wroteHdr {
+			tw.WriteHeader(http.StatusRequestEntityTooLarge)
+		}
 	})
 }
 
@@ -72,11 +76,15 @@ func (g *Gateway) stage2Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, ok := auth.FromTokenInfo(mcpauth.TokenInfoFromContext(r.Context()))
 		if !ok {
-			next.ServeHTTP(w, r)
+			writeEdgeError(w, http.StatusUnauthorized, 0, "authentication required")
 			return
 		}
+		tokKey := p.TokenID
+		if tokKey == "" {
+			tokKey = "unknown"
+		}
 		if tokenLim != nil {
-			if allowed, wait := tokenLim.Allow(p.TokenID); !allowed {
+			if allowed, wait := tokenLim.Allow(tokKey); !allowed {
 				g.reject("rate_limit")
 				writeEdgeError(w, http.StatusTooManyRequests, limit.RetryAfterSeconds(wait), "rate limit exceeded; retry shortly")
 				return
@@ -90,7 +98,7 @@ func (g *Gateway) stage2Wrap(next http.Handler) http.Handler {
 			}
 		}
 		if inflight != nil {
-			callerKey := p.TokenID
+			callerKey := tokKey
 			if p.UserID != "" {
 				callerKey = "user:" + p.UserID
 			}
@@ -119,14 +127,14 @@ func writeEdgeError(w http.ResponseWriter, status, retryAfter int, msg string) {
 // maxBytesTrackReader wraps http.MaxBytesReader to record when the limit fired.
 type maxBytesTrackReader struct {
 	rc       io.ReadCloser
-	tooLarge bool
+	tooLarge atomic.Bool
 }
 
 func (m *maxBytesTrackReader) Read(p []byte) (int, error) {
 	n, err := m.rc.Read(p)
 	var mbe *http.MaxBytesError
 	if errors.As(err, &mbe) {
-		m.tooLarge = true
+		m.tooLarge.Store(true)
 	}
 	return n, err
 }
@@ -149,11 +157,12 @@ func (w *maxBytesResponseWriter) WriteHeader(code int) {
 		return
 	}
 	w.wroteHdr = true
-	if w.track.tooLarge {
+	if w.track.tooLarge.Load() {
 		w.replaced = true
 		if w.onTooLarge != nil {
 			w.onTooLarge()
 		}
+		w.Header().Del("Content-Length")
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.ResponseWriter.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -175,6 +184,12 @@ func (w *maxBytesResponseWriter) Write(b []byte) (int, error) {
 
 // Flush forwards streaming flushes for SSE responses.
 func (w *maxBytesResponseWriter) Flush() {
+	if !w.wroteHdr {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.replaced {
+		return
+	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
