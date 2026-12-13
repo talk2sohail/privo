@@ -270,6 +270,32 @@ func (s *Sealer) Endorse(ctx context.Context) error {
 		Signature: base64.StdEncoding.EncodeToString(sig), EndorsedAt: s.now()})
 }
 
+// EndorseIfUsed endorses the previous signing key only when it actually signed
+// an audit block or prune record, or endorsed an earlier key, for s.Org. This
+// prevents a swapped or mistaken PRIVO_MASTER_KEY_PREVIOUS from polluting
+// audit_keys with an unused trust anchor.
+func (s *Sealer) EndorseIfUsed(ctx context.Context) (bool, error) {
+	if len(s.Keys.Previous()) == 0 {
+		return false, nil
+	}
+	_, curID, err := SigningKey(s.Keys.Current(), s.Org)
+	if err != nil {
+		return false, err
+	}
+	_, oldID, err := SigningKey(s.Keys.Previous(), s.Org)
+	if err != nil {
+		return false, err
+	}
+	if oldID == curID {
+		return false, nil
+	}
+	seen, err := s.Store.AuditKeySeen(ctx, s.Org, oldID)
+	if err != nil || !seen {
+		return false, err
+	}
+	return true, s.Endorse(ctx)
+}
+
 // Run seals every Interval until ctx ends, and once more on the way out so a
 // clean shutdown leaves nothing unsealed. It applies retention at start and
 // every hour.
@@ -282,8 +308,9 @@ func (s *Sealer) Run(ctx context.Context) {
 	if log == nil {
 		log = slog.Default()
 	}
-	// During a master key rotation, the new key vouches for the old one.
-	if err := s.Endorse(ctx); err != nil && ctx.Err() == nil {
+	// During a master key rotation, vouch for the previous signing key only if it
+	// has actually been used in this org's chain.
+	if _, err := s.EndorseIfUsed(ctx); err != nil && ctx.Err() == nil {
 		log.Error("audit: endorse the previous signing key", "err", err)
 	}
 	t := time.NewTicker(every)

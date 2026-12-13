@@ -69,28 +69,47 @@ directory (`--force` is not needed there) before you rely on it.
 
 ## Rotating the master key
 
+*Arrived in 0.21.0.*
+
 The master key wraps each organisation's data key (`org_keys`) and derives its
 audit signing key ([ADR 0003](https://github.com/talk2sohail/privoclub/blob/main/docs/adr/0003-secrets-and-authentication.md),
 [ADR 0028](https://github.com/talk2sohail/privoclub/blob/main/docs/adr/0028-audit-signing-key-and-checkpoints.md)).
-Rotate it in two steps without re-encrypting every credential or breaking
-earlier audit blocks:
+Rotating it re-wraps every local `org_keys` row under the new master key
+(audited as `key.rewrap:v<N>`) and endorses the retiring audit signing key so
+pre-rotation audit blocks keep verifying after the old key is removed.
+
+Two safe procedures:
+
+**Recommended — rolling restart (no cache window):**
 
 1. Generate the new 32-byte base64 key (`openssl rand -base64 32`) and back it
    up in your password manager.
 2. Mount the retiring key at `PRIVO_MASTER_KEY_PREVIOUS_FILE` and put the new
-   key in `PRIVO_MASTER_KEY_FILE`, then restart Privo (or run
-   `privo key rotate` before restarting). On start, Privo re-wraps every local
-   org data key under the new master key (audited as `key.rewrap:v<N>`) and
-   endorses the retiring audit signing key so pre-rotation audit blocks keep
-   verifying. Check logs for `master key rotation complete`.
+   key in `PRIVO_MASTER_KEY_FILE`, then restart Privo. On start, Privo
+   re-wraps every local org data key and endorses the retiring audit signing
+   key. Check logs for `master key rotation complete`.
 3. Remove `PRIVO_MASTER_KEY_PREVIOUS_FILE` and restart Privo. Run
    `privo audit verify` to confirm the full audit chain verifies under the new
    key alone.
 
+**Offline CLI (single start with the new key):**
+
+1. Stop `privo serve` so it releases the database writer lease.
+2. Run `privo key rotate` with both `PRIVO_MASTER_KEY_FILE` (new) and
+   `PRIVO_MASTER_KEY_PREVIOUS_FILE` (old).
+3. Start `privo serve` with only `PRIVO_MASTER_KEY_FILE` (new) and run
+   `privo audit verify`.
+
 ```sh
-docker exec <container> /privo key rotate      # explicit rotation (also runs automatically on start when PREVIOUS is set)
-docker exec <container> /privo audit verify    # confirm the full chain verifies after retiring the old key
+privo key rotate          # offline rotation (refuses to run while privo serve holds the lease; pass --online only if restarting immediately)
+privo audit verify        # confirm the full chain verifies after retiring the old key
 ```
+
+!!! note "If the retiring master key leaked"
+    KEK rotation keeps the underlying org data key bytes unchanged so existing
+    credentials need not be rewritten. If the leaked key was exposed together
+    with a copy of the database or backup, also rotate upstream credentials at
+    their providers ([If the master key leaks](../security/secrets.md#if-the-master-key-leaks)).
 
 ## Upgrades
 

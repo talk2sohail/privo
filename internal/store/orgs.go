@@ -46,6 +46,24 @@ func (s *Store) OrgBySlug(ctx context.Context, slug string) (Org, error) {
 	return o, err
 }
 
+// ListOrgs returns every organisation in creation order.
+func (s *Store) ListOrgs(ctx context.Context) ([]Org, error) {
+	rows, err := s.r.QueryContext(ctx, `SELECT id, slug, name FROM orgs ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Org
+	for rows.Next() {
+		var o Org
+		if err := rows.Scan(&o.ID, &o.Slug, &o.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
 // OrgKey is one version of an org's wrapped data key (ADR 0013).
 type OrgKey struct {
 	Version    uint32
@@ -107,18 +125,26 @@ func (s *Store) ListOrgKeys(ctx context.Context, org OrgID) ([]OrgKey, error) {
 	return out, rows.Err()
 }
 
-// UpdateOrgKeyWrappedDEK replaces the wrapped DEK for one org key version
-// during KEK rotation (ADR 0003) and records the admin audit event in the same
-// transaction.
-func (s *Store) UpdateOrgKeyWrappedDEK(ctx context.Context, org OrgID, version uint32, wrapped []byte, ev AuditEvent) error {
+// UpdateOrgKeyWrappedDEK replaces the wrapped DEK for one local org key version
+// during KEK rotation (ADR 0003) using compare-and-swap on expectedOldWrapped,
+// and records the admin audit event in the same transaction. Non-local (KMS)
+// provider rows are never modified.
+func (s *Store) UpdateOrgKeyWrappedDEK(ctx context.Context, org OrgID, version uint32, expectedOldWrapped, wrapped []byte, ev AuditEvent) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
-			UPDATE org_keys SET wrapped_dek = ? WHERE org_id = ? AND version = ?`,
-			wrapped, org, version)
+			UPDATE org_keys SET wrapped_dek = ?
+			WHERE org_id = ? AND version = ? AND provider = 'local' AND wrapped_dek = ?`,
+			wrapped, org, version, expectedOldWrapped)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
+			var exists int
+			if err := tx.QueryRowContext(ctx, `
+				SELECT 1 FROM org_keys WHERE org_id = ? AND version = ? AND provider = 'local'`,
+				org, version).Scan(&exists); err == nil {
+				return ErrConflict
+			}
 			return ErrNotFound
 		}
 		if ev.Action != "" {

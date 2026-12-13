@@ -126,11 +126,13 @@ For operators: [Secrets and keys](https://docs.privo.club/security/secrets/).
   `internal/keyring`), with the master key from a file or the environment,
   removed from the environment once read. Personal tokens are built as
   decided.
-- **Rotation is not.** `PRIVO_MASTER_KEY_PREVIOUS` is read, so a data key
-  wrapped with the previous key still opens. But nothing re-wraps data keys
-  under the new key, and no DEK rotation exists (F04, "KEK rotation
-  command"). A change of master key therefore cannot finish, and the old key
-  stays needed; the page says so.
+- **KEK rotation is built (0.21.0); DEK re-keying is planned.** Setting
+  `PRIVO_MASTER_KEY_FILE` (new) and `PRIVO_MASTER_KEY_PREVIOUS_FILE` (old)
+  automatically re-wraps every local org DEK (`Keyring.RewrapLocal`) and
+  endorses the retiring audit signing key on startup (`privo serve`) or via
+  `privo key rotate`, allowing the previous master key to be retired safely.
+  Full DEK rotation (re-encrypting every credential row under a new DEK
+  version) remains planned.
 - **Section 1:** sign-in is with GitHub (ADR 0016); OpenID Connect is ADR
   0034. Magic links and step-up re-authentication are not built.
 - **Section 2:** the OAuth authorization server is built in 0.8.0, as

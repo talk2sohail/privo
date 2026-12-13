@@ -57,17 +57,22 @@ func StaticKeyProvider(current, previous []byte) KeyProvider {
 
 func loadKey(getenv func(string) string, name string) ([]byte, error) {
 	var raw string
+	fromFile := false
 	if path := getenv(name + "_FILE"); path != "" {
 		b, err := os.ReadFile(path) //nolint:gosec // operator-supplied path is the point
 		if err != nil {
 			return nil, fmt.Errorf("vault: reading %s_FILE: %w", name, err)
 		}
 		raw = string(b)
+		fromFile = true
 	} else {
 		raw = getenv(name)
 	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
+		if fromFile {
+			return nil, fmt.Errorf("vault: %s_FILE is empty", name)
+		}
 		return nil, nil
 	}
 	key, err := DecodeKey(raw)

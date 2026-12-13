@@ -29,7 +29,7 @@ type Store interface {
 	OrgKeyVersion(ctx context.Context, org store.OrgID, version uint32) (store.OrgKey, error)
 	ListOrgKeys(ctx context.Context, org store.OrgID) ([]store.OrgKey, error)
 	InsertOrgKey(ctx context.Context, org store.OrgID, k store.OrgKey) error
-	UpdateOrgKeyWrappedDEK(ctx context.Context, org store.OrgID, version uint32, wrapped []byte, ev store.AuditEvent) error
+	UpdateOrgKeyWrappedDEK(ctx context.Context, org store.OrgID, version uint32, expectedOldWrapped, wrapped []byte, ev store.AuditEvent) error
 }
 
 // Keyring resolves and caches org data keys.
@@ -150,8 +150,10 @@ type RewrapResult struct {
 // RewrapLocal re-wraps every local org DEK wrapped under the previous master
 // key so it is wrapped under the current master key (ADR 0003). Existing
 // credentials remain decryptable without touching credential rows because the
-// underlying DEK bytes and version stay identical. Safe to call repeatedly:
-// keys already wrapped under Current() are left untouched.
+// underlying DEK bytes and version stay identical. All local versions are
+// validated and re-wrapped in memory before any row is written, and each row
+// update uses compare-and-swap on the previous ciphertext. Safe to call
+// repeatedly: keys already wrapped under Current() are left untouched.
 func (k *Keyring) RewrapLocal(ctx context.Context, org store.OrgID, actor, actorID, client string) (RewrapResult, error) {
 	p, ok := k.providers[LocalProvider]
 	if !ok || p == nil || len(p.Current()) == 0 {
@@ -161,7 +163,14 @@ func (k *Keyring) RewrapLocal(ctx context.Context, org store.OrgID, actor, actor
 	if err != nil {
 		return RewrapResult{}, fmt.Errorf("keyring: list org keys: %w", err)
 	}
+	type pending struct {
+		version uint32
+		oldWrap []byte
+		newWrap []byte
+		dek     []byte
+	}
 	var res RewrapResult
+	var plan []pending
 	for _, rec := range keys {
 		if rec.Provider != LocalProvider {
 			res.SkippedNonLocal++
@@ -172,16 +181,19 @@ func (k *Keyring) RewrapLocal(ctx context.Context, org store.OrgID, actor, actor
 			continue
 		}
 		if len(p.Previous()) == 0 {
-			return res, fmt.Errorf("keyring: key version %d cannot be unwrapped by the current master key (set PRIVO_MASTER_KEY_PREVIOUS_FILE to the retiring key)", rec.Version)
+			return RewrapResult{}, fmt.Errorf("keyring: key version %d cannot be unwrapped by the current master key (set PRIVO_MASTER_KEY_PREVIOUS_FILE to the retiring key)", rec.Version)
 		}
 		dek, err := vault.UnwrapDEK(p.Previous(), rec.WrappedDEK, string(org), rec.Version)
 		if err != nil {
-			return res, fmt.Errorf("keyring: cannot unwrap key version %d with current or previous master key: %w", rec.Version, err)
+			return RewrapResult{}, fmt.Errorf("keyring: cannot unwrap key version %d with current or previous master key: %w", rec.Version, err)
 		}
 		wrapped, err := vault.WrapDEK(p.Current(), dek, string(org), rec.Version)
 		if err != nil {
-			return res, fmt.Errorf("keyring: wrap key version %d: %w", rec.Version, err)
+			return RewrapResult{}, fmt.Errorf("keyring: wrap key version %d: %w", rec.Version, err)
 		}
+		plan = append(plan, pending{version: rec.Version, oldWrap: rec.WrappedDEK, newWrap: wrapped, dek: dek})
+	}
+	for _, item := range plan {
 		ev := store.AuditEvent{
 			ID:       ids.New(),
 			CallID:   ids.New(),
@@ -189,15 +201,15 @@ func (k *Keyring) RewrapLocal(ctx context.Context, org store.OrgID, actor, actor
 			Actor:    actor,
 			ActorID:  actorID,
 			Client:   client,
-			Action:   fmt.Sprintf("key.rewrap:v%d", rec.Version),
+			Action:   fmt.Sprintf("key.rewrap:v%d", item.version),
 			Decision: "allow",
 			Outcome:  "ok",
 		}
-		if err := k.store.UpdateOrgKeyWrappedDEK(ctx, org, rec.Version, wrapped, ev); err != nil {
-			return res, fmt.Errorf("keyring: update key version %d: %w", rec.Version, err)
+		if err := k.store.UpdateOrgKeyWrappedDEK(ctx, org, item.version, item.oldWrap, item.newWrap, ev); err != nil {
+			return res, fmt.Errorf("keyring: update key version %d: %w", item.version, err)
 		}
 		k.mu.Lock()
-		k.cache[cacheKey{org, rec.Version}] = cached{dek: dek, expires: k.now().Add(k.ttl)}
+		k.cache[cacheKey{org, item.version}] = cached{dek: item.dek, expires: k.now().Add(k.ttl)}
 		k.mu.Unlock()
 		res.Rewrapped++
 	}
