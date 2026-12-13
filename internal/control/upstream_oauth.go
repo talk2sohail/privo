@@ -247,7 +247,7 @@ func (a *API) connectURL(alias string) string {
 	if a.PublicURL == nil {
 		return ""
 	}
-	return a.PublicURL.JoinPath("connect", alias).String()
+	return a.PublicURL.JoinPath("connect", url.PathEscape(alias)).String()
 }
 
 // ---- invites
@@ -290,7 +290,7 @@ func CreateInvite(ctx context.Context, st *store.Store, org store.OrgID, publicU
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	return publicURL.JoinPath("admin", "invite", plain).String(), expires, nil
+	return publicURL.JoinPath("admin", "invite", url.PathEscape(plain)).String(), expires, nil
 }
 
 func (a *API) createInvite(w http.ResponseWriter, r *http.Request, p auth.Principal) error {

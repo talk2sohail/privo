@@ -33,7 +33,7 @@
 
 ## Build and run the binary
 
-Requires Go 1.27 or later; `go.mod` pins `go1.27.4` (GO-2026-6859). The admin
+Requires Go 1.27 or later; `go.mod` pins `go1.27.5` (GO-2026-7037 to GO-2026-7052). The admin
 app is embedded in the binary, so no Node is needed ([Building Privo](../development/building.md)).
 
 ```sh
