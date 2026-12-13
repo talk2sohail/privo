@@ -52,6 +52,10 @@
 # Reverse proxies in front of Privo (CIDRs), so per-address limits count the
 # client named in X-Forwarded-For. Coolify's Traefik runs on Docker networks.
 #trusted_proxies: 10.0.0.0/8,172.16.0.0/12
+# Global concurrent HTTP request cap (503 shedding; health endpoints exempt).
+#max_inflight: 512
+# Sustained per-caller requests/second on /mcp (429 with Retry-After; 0 = off).
+#rate_limit_rps: 20
 
 # Stdio servers. Empty refuses them; "local" runs them unisolated on this host,
 # for development only, and also needs insecure_local_runner.

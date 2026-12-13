@@ -454,7 +454,7 @@ func (e *env) signIn(b *browser, u ghUser) page {
 // setupAs claims a setup link in the browser as GitHub user u.
 func (e *env) setupAs(b *browser, token string, u ghUser) page {
 	e.t.Helper()
-	setup := b.get("/admin/setup/" + token)
+	setup := b.post("/admin/setup", url.Values{"token": {token}})
 	if setup.StatusCode != http.StatusOK {
 		e.t.Fatalf("setup page: status %d", setup.StatusCode)
 	}

@@ -273,6 +273,22 @@ func (p *person) signInThroughGitHub(start *http.Response) (*http.Response, stri
 	return p.follow("GitHub", toGitHub)
 }
 
+// redeemLink opens a fragment-carrying setup or invite URL as a browser does:
+// GET the clean path (verifying the fragment stays off the wire), then POST the
+// token in the form body.
+func (p *person) redeemLink(link string) (*http.Response, string) {
+	p.t.Helper()
+	baseURL, tok, ok := strings.Cut(link, "#")
+	if !ok || tok == "" {
+		p.t.Fatalf("expected fragment token in %q", link)
+	}
+	landing, landingBody := p.do(http.MethodGet, baseURL, nil, nil)
+	if landing.StatusCode != http.StatusOK || !strings.Contains(landingBody, `/admin/assets/redeem.js`) {
+		p.t.Fatalf("redeem landing %s: %d\n%s", baseURL, landing.StatusCode, landingBody)
+	}
+	return p.do(http.MethodPost, baseURL, url.Values{"token": {tok}}, nil)
+}
+
 var (
 	setupTokenField = regexp.MustCompile(`name="setup_token" value="([^"]+)"`)
 	csrfField       = regexp.MustCompile(`name="csrf" value="([^"]+)"`)
@@ -306,11 +322,11 @@ func TestWebSetupAndApprovals(t *testing.T) {
 		t.Fatalf("admin setup-link: %v", err)
 	}
 	link := strings.TrimSpace(string(out))
-	if !strings.HasPrefix(link, g.base+"/admin/setup/privo_setup_") {
+	if !strings.HasPrefix(link, g.base+"/admin/setup#privo_setup_") {
 		t.Fatalf("setup link %q", link)
 	}
 	boss := newPerson(t, g)
-	setupPage, body := boss.do(http.MethodGet, link, nil, nil)
+	setupPage, body := boss.redeemLink(link)
 	m := setupTokenField.FindStringSubmatch(body)
 	if setupPage.StatusCode != http.StatusOK || m == nil {
 		t.Fatalf("setup page: %d\n%s", setupPage.StatusCode, body)
@@ -325,7 +341,7 @@ func TestWebSetupAndApprovals(t *testing.T) {
 		t.Fatalf("callback: %d %s\n%s", cb.StatusCode, cb.Header.Get("Location"), body)
 	}
 	// The same link is spent.
-	if res, _ := newPerson(t, g).do(http.MethodGet, link, nil, nil); res.StatusCode != http.StatusNotFound {
+	if res, _ := newPerson(t, g).redeemLink(link); res.StatusCode != http.StatusNotFound {
 		t.Errorf("a used setup link: status %d, want 404", res.StatusCode)
 	}
 
@@ -406,7 +422,7 @@ func TestWebSetupAndApprovals(t *testing.T) {
 	// Nothing secret reached the logs: not the client secret, the setup token,
 	// a code or an access token.
 	logs := g.logs.String()
-	for _, secret := range append([]string{webClientSecret, m[1], strings.TrimPrefix(link, g.base+"/admin/setup/")}, gh.secrets...) {
+	for _, secret := range append([]string{webClientSecret, m[1], strings.TrimPrefix(link, g.base+"/admin/setup#")}, gh.secrets...) {
 		if strings.Contains(logs, secret) {
 			t.Errorf("the gateway's logs contain a secret (%d chars, starts %q)", len(secret), secret[:4])
 		}
@@ -427,7 +443,7 @@ func TestWebDisabledByDefault(t *testing.T) {
 	cmd := g.command("admin", "setup-link")
 	var errs strings.Builder
 	cmd.Stderr = &errs
-	if out, err := cmd.Output(); err != nil || !strings.Contains(string(out), "/admin/setup/privo_setup_") || !strings.Contains(errs.String(), "PRIVO_GITHUB_CLIENT_ID") {
+	if out, err := cmd.Output(); err != nil || !strings.Contains(string(out), "/admin/setup#privo_setup_") || !strings.Contains(errs.String(), "PRIVO_GITHUB_CLIENT_ID") {
 		t.Errorf("setup-link without GitHub settings: %v %q %q", err, out, errs.String())
 	}
 }

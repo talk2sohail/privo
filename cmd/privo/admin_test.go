@@ -33,7 +33,7 @@ func adminEnv(t *testing.T, extra map[string]string) (func(string) string, strin
 func setupLinkToken(t *testing.T, stdout string) string {
 	t.Helper()
 	line := strings.TrimSpace(stdout)
-	const prefix = "https://privo.example.com/admin/setup/"
+	const prefix = "https://privo.example.com/admin/setup#"
 	if !strings.HasPrefix(line, prefix) || strings.Contains(line, "\n") {
 		t.Fatalf("stdout %q is not just the setup URL", stdout)
 	}
@@ -249,7 +249,7 @@ func TestWebSettingsDoNotBreakOtherCommands(t *testing.T) {
 func inviteToken(t *testing.T, stdout string) string {
 	t.Helper()
 	line := strings.TrimSpace(stdout)
-	const prefix = "https://privo.example.com/admin/invite/"
+	const prefix = "https://privo.example.com/admin/invite#"
 	if !strings.HasPrefix(line, prefix) || strings.Contains(line, "\n") {
 		t.Fatalf("stdout %q is not just the invite URL", stdout)
 	}

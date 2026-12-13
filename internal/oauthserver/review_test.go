@@ -256,3 +256,53 @@ func TestVerifyChecksTheStoredSubjectAndResource(t *testing.T) {
 		})
 	}
 }
+
+// Boundary 1 (E-01, E-02 M27/M28): POST /oauth/token, /oauth/revoke, and
+// /oauth/register enforce per-address GCRA rate limiting and emit OnReject.
+func TestOAuthPublicEndpointsRateLimited(t *testing.T) {
+	var rejected int
+	e := newEnv(t, func(o *Options, _ *Clients) {
+		o.Registration = true
+		o.PublicRateLimitRPS = 1 // burst = 10
+		o.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+		o.OnReject = func(reason string) {
+			if reason == "rate_limit" {
+				rejected++
+			}
+		}
+	})
+
+	call := func(path, clientIP, contentType, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, issuer+path, strings.NewReader(body))
+		req.RemoteAddr = "192.0.2.10:1234"
+		req.Header.Set("X-Forwarded-For", clientIP)
+		req.Header.Set("Content-Type", contentType)
+		rec := httptest.NewRecorder()
+		e.mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, tc := range []struct {
+		name, path, ip, ct, body string
+	}{
+		{"token", "/oauth/token", "203.0.113.1", "application/x-www-form-urlencoded", "grant_type=authorization_code"},
+		{"revoke", "/oauth/revoke", "203.0.113.2", "application/x-www-form-urlencoded", "token=bogus"},
+		{"register", "/oauth/register", "203.0.113.3", "application/json", `{"redirect_uris":["https://bad.example/cb"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := range 10 {
+				rec := call(tc.path, tc.ip, tc.ct, tc.body)
+				if rec.Code == http.StatusTooManyRequests {
+					t.Fatalf("%s request %d hit 429 before burst exhausted", tc.name, i)
+				}
+			}
+			rec := call(tc.path, tc.ip, tc.ct, tc.body)
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("%s 11th request: status=%d Retry-After=%q, want 429 with Retry-After", tc.name, rec.Code, rec.Header().Get("Retry-After"))
+			}
+		})
+	}
+	if rejected < 3 {
+		t.Fatalf("OnReject(\"rate_limit\") count = %d, want >= 3", rejected)
+	}
+}

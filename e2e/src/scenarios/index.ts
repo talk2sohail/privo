@@ -9,6 +9,7 @@ import { scenario07AuthOAuthRevocation } from "./07-auth-oauth-revocation.js";
 import { scenario08PersonalKeyUpstream } from "./08-personal-key-upstream.js";
 import { scenario09AuditTelemetryUi } from "./09-audit-telemetry-ui.js";
 import { scenario10ExploratoryGapFinder } from "./10-exploratory-gap-finder.js";
+import { scenario11EdgeBoundaryHardening } from "./11-edge-boundary-hardening.js";
 import type { Scenario } from "./types.js";
 
 export const ALL_SCENARIOS: Scenario[] = [
@@ -22,6 +23,7 @@ export const ALL_SCENARIOS: Scenario[] = [
   scenario08PersonalKeyUpstream,
   scenario09AuditTelemetryUi,
   scenario10ExploratoryGapFinder,
+  scenario11EdgeBoundaryHardening,
 ];
 
 export function selectScenarios(suite: SuiteName, filter?: string[]): Scenario[] {

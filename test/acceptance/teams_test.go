@@ -23,7 +23,7 @@ func ownerOf(t *testing.T, g *gateway, gh *acceptanceGitHub) *person {
 		t.Fatal(err)
 	}
 	boss := newPerson(t, g)
-	_, body := boss.do(http.MethodGet, strings.TrimSpace(string(out)), nil, nil)
+	_, body := boss.redeemLink(strings.TrimSpace(string(out)))
 	gh.as = fakeGitHubUser{ID: 1, Login: "boss", Name: "Boss"}
 	start, _ := boss.do(http.MethodPost, g.base+"/auth/github/start", url.Values{"setup_token": {setupTokenField.FindStringSubmatch(body)[1]}}, nil)
 	if cb, _ := boss.signInThroughGitHub(start); cb.Header.Get("Location") != "/admin/servers" {
@@ -43,7 +43,7 @@ func join(t *testing.T, g *gateway, gh *acceptanceGitHub, boss *person, name str
 		t.Fatalf("invite %s: %d %v", name, code, inv)
 	}
 	p := newPerson(t, g)
-	_, body := p.do(http.MethodGet, link, nil, nil)
+	_, body := p.redeemLink(link)
 	gh.as = fakeGitHubUser{ID: githubID, Login: name + "-gh", Name: strings.ToUpper(name[:1]) + name[1:]}
 	start, _ := p.do(http.MethodPost, g.base+"/auth/github/start", url.Values{"invite_token": {inviteTokenField.FindStringSubmatch(body)[1]}}, nil)
 	if cb, _ := p.signInThroughGitHub(start); cb.Header.Get("Location") != "/admin/start" {

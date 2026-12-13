@@ -12,6 +12,7 @@ import (
 
 	"privo.club/privo/internal/buildinfo"
 	"privo.club/privo/internal/health"
+	"privo.club/privo/internal/limit"
 )
 
 // Options configure a Server.
@@ -19,6 +20,15 @@ type Options struct {
 	Logger          *slog.Logger
 	Health          *health.Registry
 	ShutdownTimeout time.Duration
+	// Secure is true when the gateway is served over HTTPS (PRIVO_PUBLIC_URL
+	// uses https), enabling Strict-Transport-Security on responses.
+	Secure bool
+	// MaxInFlight caps concurrent non-health HTTP requests with 503 shedding
+	// (ADR 0010). Zero means unlimited.
+	MaxInFlight int
+	// OnReject is called with the rejection reason ("inflight") when the
+	// global in-flight cap sheds a request.
+	OnReject func(reason string)
 	// Routes lets later packages (gateway, admin API) mount handlers.
 	Routes func(mux *http.ServeMux)
 	// Home is what the root page offers.
@@ -53,16 +63,47 @@ func New(opts Options) *Server {
 	if opts.Routes != nil {
 		opts.Routes(mux)
 	}
+	inflight := limit.NewInFlight(opts.MaxInFlight)
+	handler := edgeMiddleware(mux, opts.Secure, inflight, opts.OnReject)
 	return &Server{
 		opts: opts,
 		http: &http.Server{
-			Handler:           mux,
+			Handler:           handler,
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       120 * time.Second,
 			MaxHeaderBytes:    1 << 20,
 			ErrorLog:          slog.NewLogLogger(opts.Logger.Handler(), slog.LevelWarn),
 		},
 	}
+}
+
+func edgeMiddleware(next http.Handler, secure bool, inflight *limit.InFlight, onReject func(string)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdr := w.Header()
+		hdr.Set("X-Content-Type-Options", "nosniff")
+		if secure {
+			hdr.Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		if inflight != nil && !isHealthPath(r.URL.Path) {
+			if !inflight.Acquire() {
+				if onReject != nil {
+					onReject("inflight")
+				}
+				hdr.Set("Content-Type", "application/json")
+				hdr.Set("Cache-Control", "no-store")
+				hdr.Set("Retry-After", "1")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"server busy; retry shortly"}` + "\n"))
+				return
+			}
+			defer inflight.Release()
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isHealthPath(path string) bool {
+	return path == "/livez" || path == "/readyz" || path == "/version"
 }
 
 // Serve accepts connections on ln until ctx is cancelled, then drains:

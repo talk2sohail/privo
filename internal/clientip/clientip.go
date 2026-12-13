@@ -16,23 +16,34 @@ import (
 )
 
 // From returns the address r came from, given the proxies Privo trusts.
+// X-Forwarded-For headers are scanned from right to left without splitting the
+// full string, so an attacker prepending thousands of bogus hops cannot force
+// O(N) allocations.
 func From(r *http.Request, trusted []netip.Prefix) netip.Addr {
 	peer := parse(r.RemoteAddr)
 	if !peer.IsValid() || !in(peer, trusted) {
 		return peer
 	}
 	hops := r.Header.Values("X-Forwarded-For")
-	var all []string
-	for _, h := range hops {
-		all = append(all, strings.Split(h, ",")...)
-	}
-	for i := len(all) - 1; i >= 0; i-- {
-		a := parse(strings.TrimSpace(all[i]))
-		if !a.IsValid() {
-			return peer // a hop we cannot read: stop at the last proxy we trust
-		}
-		if !in(a, trusted) {
-			return a
+	for hi := len(hops) - 1; hi >= 0; hi-- {
+		rem := hops[hi]
+		for {
+			idx := strings.LastIndexByte(rem, ',')
+			part := rem
+			if idx >= 0 {
+				part = rem[idx+1:]
+			}
+			a := parse(strings.TrimSpace(part))
+			if !a.IsValid() {
+				return peer // a hop we cannot read: stop at the last proxy we trust
+			}
+			if !in(a, trusted) {
+				return a
+			}
+			if idx < 0 {
+				break
+			}
+			rem = rem[:idx]
 		}
 	}
 	return peer
@@ -44,6 +55,7 @@ func Key(a netip.Addr) string {
 	if !a.IsValid() {
 		return ""
 	}
+	a = a.Unmap()
 	if a.Is4() {
 		return a.String()
 	}
