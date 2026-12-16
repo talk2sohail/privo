@@ -300,7 +300,7 @@ func (s *Store) SessionByHash(ctx context.Context, org OrgID, hash string, now t
 // TouchSession records activity. It writes at most once a minute per session, so
 // a busy page does not turn every request into a write.
 func (s *Store) TouchSession(ctx context.Context, org OrgID, hash string, now time.Time) error {
-	_, err := s.w.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		UPDATE sessions SET last_seen_at = ? WHERE org_id = ? AND id = ? AND last_seen_at < ?`,
 		ts(now), org, hash, ts(now.Add(-touchEvery)))
 	return err
@@ -484,6 +484,9 @@ func (s *Store) CreateConnectState(ctx context.Context, org OrgID, st ConnectSta
 // statement, so a second use finds nothing. An expired or unknown state, and
 // a row of any other purpose, is ErrNotFound.
 func (s *Store) UseConnectState(ctx context.Context, org OrgID, hash string, now time.Time) (ConnectState, error) {
+	if err := s.checkLease(); err != nil {
+		return ConnectState{}, err
+	}
 	st := ConnectState{Hash: hash}
 	var expires string
 	err := s.w.QueryRowContext(ctx, `
@@ -494,7 +497,7 @@ func (s *Store) UseConnectState(ctx context.Context, org OrgID, hash string, now
 		return ConnectState{}, ErrNotFound
 	}
 	if err != nil {
-		return ConnectState{}, err
+		return ConnectState{}, s.writeErr(err)
 	}
 	st.ExpiresAt = parseTS(expires)
 	return st, nil

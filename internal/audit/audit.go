@@ -157,7 +157,7 @@ func (w *Writer) run() {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				err = w.store.InsertAudit(ctx, org, evs...)
 				cancel()
-				if err == nil {
+				if err == nil || errors.Is(err, store.ErrLeaseLost) {
 					break
 				}
 				time.Sleep(flushBackoff << attempt)

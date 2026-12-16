@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -103,20 +104,36 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	}
 	// Clean-up runs after ctx is cancelled by SIGTERM, so it must not use ctx.
 	defer func() { _ = st.Close() }() //nolint:contextcheck // see comment above
-	org, err := st.EnsureOrg(ctx, DefaultOrgSlug, "Default")
+
+	// Cancel the gateway lifecycle immediately if the SQLite writer lease is
+	// lost (another writer took ownership or renewals failed past LeaseTTL),
+	// preventing split-brain operation and prompting orchestrator restart.
+	runCtx, cancelRun := context.WithCancel(ctx)
+	leaseWatchDone := make(chan struct{})
+	go func() {
+		defer close(leaseWatchDone)
+		select {
+		case <-runCtx.Done():
+		case <-st.LeaseLost():
+			logger.Error("database writer lease lost; draining and exiting to prevent split-brain", "err", st.LeaseErr())
+			cancelRun()
+		}
+	}()
+	defer func() { cancelRun(); <-leaseWatchDone }()
+	org, err := st.EnsureOrg(runCtx, DefaultOrgSlug, "Default")
 	if err != nil {
 		return err
 	}
 	kr := keyring.New(st, keys)
-	if err := kr.EnsureOrgKey(ctx, org.ID); err != nil {
+	if err := kr.EnsureOrgKey(runCtx, org.ID); err != nil {
 		return err
 	}
 	// A database restored with the wrong master key would start and then fail on
 	// every credential. Opening the org key once makes that a clear stop.
-	if _, _, err := kr.Current(ctx, org.ID); err != nil {
+	if _, _, err := kr.Current(runCtx, org.ID); err != nil {
 		return fmt.Errorf("the master key cannot open this database (is PRIVO_MASTER_KEY_FILE the key it was created with, or a restored backup's key?): %w", err)
 	}
-	if err := bootstrapAtStartup(ctx, st, org.ID, bs, logger); err != nil {
+	if err := bootstrapAtStartup(runCtx, st, org.ID, bs, logger); err != nil {
 		return err
 	}
 
@@ -133,20 +150,21 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	if cfg.TelemetryRetentionDays == 0 {
 		// Off means nothing kept: what an earlier run recorded goes too, so the
 		// API does not keep serving it (review of 2026-11-15, T-04).
+		pruneCtx, stopPrune := context.WithCancel(runCtx)
 		pruneDone := make(chan struct{})
 		go func() {
 			defer close(pruneDone)
-			if n, err := st.PruneTelemetry(ctx, org.ID, time.Now().Add(time.Hour)); err != nil {
+			if n, err := st.PruneTelemetry(pruneCtx, org.ID, time.Now().Add(time.Hour)); err != nil {
 				logger.Warn("deleting call statistics after they were switched off", "err", err)
 			} else if n > 0 {
 				logger.Info("call statistics are off; deleted what was kept", "rows", n)
 			}
 		}()
-		defer func() { <-pruneDone }() // before the store is closed
+		defer func() { stopPrune(); <-pruneDone }() // before the store is closed
 	}
 	if cfg.TelemetryRetentionDays > 0 {
 		days := cfg.TelemetryRetentionDays
-		pruneCtx, stopPrune := context.WithCancel(ctx)
+		pruneCtx, stopPrune := context.WithCancel(runCtx)
 		pruneDone := make(chan struct{})
 		go func() {
 			pruneEvery(pruneCtx, time.Hour, logger, "telemetry", func(ctx context.Context) error {
@@ -178,12 +196,12 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 		Grants: grantSource, Diagnostics: rec})
 	defer mgr.Close()
 	metrics.Upstreams = mgr.UpstreamStates
-	if err := mgr.Sync(ctx, org.ID); err != nil {
+	if err := mgr.Sync(runCtx, org.ID); err != nil {
 		return err
 	}
 	if cfg.BackupInterval > 0 {
 		job := &backupJob{st: st, org: org.ID, dataDir: cfg.DataDir, dir: cfg.BackupDir, interval: cfg.BackupInterval, keep: cfg.BackupKeep, logger: logger, now: time.Now}
-		jobCtx, stopJob := context.WithCancel(ctx)
+		jobCtx, stopJob := context.WithCancel(runCtx)
 		jobDone := make(chan struct{})
 		go func() { job.run(jobCtx); close(jobDone) }()
 		defer func() { stopJob(); <-jobDone }() // before the store is closed
@@ -197,7 +215,7 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	// The tamper-evident chain (ADR 0006, 0028): seal new events every few
 	// seconds, signed with a key derived from the master key.
 	sealer := &audit.Sealer{Store: st, Keys: keys, Org: org.ID, Logger: logger}
-	sealCtx, stopSeal := context.WithCancel(ctx)
+	sealCtx, stopSeal := context.WithCancel(runCtx)
 	sealDone := make(chan struct{})
 	go func() { sealer.Run(sealCtx); close(sealDone) }()
 	defer func() { stopSeal(); <-sealDone }() // before the writer and the store close
@@ -235,10 +253,11 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 		// private range allowed, whatever PRIVO_EGRESS_ALLOW_CIDRS lets the
 		// upstream connections reach (review of 2026-11-15, S-05).
 		clients := &oauthserver.Clients{Org: org.ID, Store: st, Policy: webCfg.OAuthClients, HTTP: oauthserver.NewDocumentClient(egress.Policy{})}
-		authServer, err = oauthserver.New(ctx, oauthserver.Options{Org: org.ID, Store: st, Keys: kr, Audit: aw, Clients: clients,
+		authServer, err = oauthserver.New(runCtx, oauthserver.Options{Org: org.ID, Store: st, Keys: kr, Audit: aw, Clients: clients,
 			Issuer: strings.TrimSuffix(cfg.PublicURL.String(), "/"), Registration: webCfg.OAuthRegistration,
 			TrustedProxies: cfg.TrustedProxies, Logger: logger})
 		if err != nil {
+			_ = ln.Close()
 			return err
 		}
 		authn.AcceptOAuth(authServer)
@@ -250,13 +269,18 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	}
 
 	site := adminSite(webCfg, cfg, policy, st, org.ID, aw, logger, siteConnections{grants: grantSvc, oauth: oauthClient, upstream: mgr, api: api, keys: kr, authServer: authServer})
-	siteCtx, stopSite := context.WithCancel(ctx)
-	siteDone := make(chan struct{})
-	go func() { site.Run(siteCtx, 10*time.Minute); close(siteDone) }()
+	siteCtx, stopSite := context.WithCancel(runCtx)
+	var siteWG sync.WaitGroup
+	siteWG.Add(1)
+	go func() { defer siteWG.Done(); site.Run(siteCtx, 10*time.Minute) }()
 	if authServer != nil {
-		go pruneEvery(siteCtx, 10*time.Minute, logger, "authorization server", authServer.Prune)
+		siteWG.Add(1)
+		go func() {
+			defer siteWG.Done()
+			pruneEvery(siteCtx, 10*time.Minute, logger, "authorization server", authServer.Prune)
+		}()
 	}
-	defer func() { stopSite(); <-siteDone }() // before the store is closed
+	defer func() { stopSite(); siteWG.Wait() }() // wait for both web & OAuth pruners before closing the store
 
 	reg := health.NewRegistry(0)
 	reg.Register("database", st.Ping)
@@ -284,7 +308,11 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 			})
 		},
 	})
-	return srv.Serve(ctx, ln)
+	serveErr := srv.Serve(runCtx, ln)
+	if lerr := st.LeaseErr(); lerr != nil {
+		return lerr
+	}
+	return serveErr
 }
 
 // serveMetrics serves Prometheus metrics on their own listener (ADR 0024

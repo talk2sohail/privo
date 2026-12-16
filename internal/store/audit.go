@@ -133,7 +133,7 @@ func (s *Store) Setting(ctx context.Context, org OrgID, key, def string) (string
 
 // SetSetting writes a per-org setting.
 func (s *Store) SetSetting(ctx context.Context, org OrgID, key, value string) error {
-	_, err := s.w.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		INSERT INTO settings (org_id, key, value) VALUES (?, ?, ?)
 		ON CONFLICT (org_id, key) DO UPDATE SET value = excluded.value`, org, key, value)
 	return err

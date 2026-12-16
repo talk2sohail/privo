@@ -260,7 +260,7 @@ type AuditKeyEndorsement struct {
 
 // AddAuditKeyEndorsement stores an endorsement once.
 func (s *Store) AddAuditKeyEndorsement(ctx context.Context, org OrgID, e AuditKeyEndorsement) error {
-	_, err := s.w.ExecContext(ctx, `INSERT INTO audit_keys (org_id, key_id, public_key, endorsed_by, signature, endorsed_at) VALUES (?, ?, ?, ?, ?, ?)
+	_, err := s.execWrite(ctx, `INSERT INTO audit_keys (org_id, key_id, public_key, endorsed_by, signature, endorsed_at) VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT (org_id, key_id, endorsed_by) DO NOTHING`, org, e.KeyID, e.PublicKey, e.EndorsedBy, e.Signature, ts(e.EndorsedAt))
 	return err
 }

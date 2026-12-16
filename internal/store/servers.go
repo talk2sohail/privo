@@ -205,7 +205,7 @@ func (s *Store) ServerByID(ctx context.Context, org OrgID, id string) (Server, e
 
 // SetServerEnabled enables or disables a server.
 func (s *Store) SetServerEnabled(ctx context.Context, org OrgID, id string, enabled bool) error {
-	res, err := s.w.ExecContext(ctx, `UPDATE servers SET enabled = ?, updated_at = ? WHERE org_id = ? AND id = ?`,
+	res, err := s.execWrite(ctx, `UPDATE servers SET enabled = ?, updated_at = ? WHERE org_id = ? AND id = ?`,
 		enabled, ts(time.Now()), org, id)
 	if err != nil {
 		return err

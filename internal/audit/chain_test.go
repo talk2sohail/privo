@@ -276,3 +276,34 @@ func TestErasureCoversTheMembersOAuthClients(t *testing.T) {
 		t.Fatalf("after erasure: %+v", r)
 	}
 }
+
+func TestSealAndVerifyWholeSecondAndLegacyTimestamps(t *testing.T) {
+	ctx := context.Background()
+	e := newChainEnv(t)
+
+	// Insert whole-second (.000000000Z) and sub-second events through the store.
+	base := time.Date(2026, 12, 17, 1, 2, 3, 0, time.UTC)
+	events := []store.AuditEvent{
+		{ID: "ts01", CallID: "c1", Phase: "intent", Time: base, Actor: "ada", ActorID: "tok-ada", Server: "github", Item: "merge", Action: "tools/call", Decision: "allow"},
+		{ID: "ts02", CallID: "c2", Phase: "intent", Time: base.Add(time.Nanosecond), Actor: "ada", ActorID: "tok-ada", Server: "github", Item: "merge", Action: "tools/call", Decision: "allow"},
+		{ID: "ts03", CallID: "c3", Phase: "intent", Time: base.Add(500 * time.Millisecond), Actor: "ada", ActorID: "tok-ada", Server: "github", Item: "merge", Action: "tools/call", Decision: "allow"},
+	}
+	if err := e.st.InsertAudit(ctx, e.org, events...); err != nil {
+		t.Fatalf("InsertAudit: %v", err)
+	}
+	if n, err := e.seal.SealOnce(ctx); err != nil || n != 3 {
+		t.Fatalf("SealOnce = %d, %v; want 3, nil", n, err)
+	}
+	if r := e.verify(t); !r.OK || r.Events != 3 {
+		t.Fatalf("Verify fixed-width whole-second block: %+v", r)
+	}
+
+	// Simulate a legacy row written by an older binary using RFC3339 (no ".000000000")
+	// for the exact same whole-second instant: EventHash must stay identical.
+	if _, err := e.db.ExecContext(ctx, `UPDATE audit_events SET ts = '2026-12-17T01:02:03Z' WHERE id = 'ts01'`); err != nil {
+		t.Fatalf("rewrite legacy ts: %v", err)
+	}
+	if r := e.verify(t); !r.OK || r.Events != 3 {
+		t.Fatalf("Verify with legacy RFC3339 whole-second row: %+v", r)
+	}
+}

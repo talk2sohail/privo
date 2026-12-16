@@ -2075,3 +2075,29 @@ deliberate: they show how Privo is checked.
   protection, Dependabot alerts; a ruleset on `main` (pull request and the
   CI checks required, no force push)
 - [ ] Distribution and deployment for any team: ADR 0030
+
+## Boundary 5. Persistence & SQLite Reliability
+Status: Done
+
+Goal: harden the SQLite persistence boundary (ADR 0002) against lexical timestamp
+misordering, split-brain writes on writer-lease loss, network filesystem
+corruption, and shutdown races on the OAuth pruner goroutine.
+
+### Threat Matrix
+
+| Attacker / Failure Position | Attack Vector / Fault | Defense / Invariant | Named Adversarial Test | Residual Risk |
+| --- | --- | --- | --- | --- |
+| Stalled or partitioned Privo process during rolling redeploy | Old process pauses past `LeaseTTL`, new process acquires writer lease, old process resumes (or finishes an already-open transaction) and writes stale mutations/audit rows (split-brain) | `heartbeat()` checks `RowsAffected() == 0` AND enforces a hard `LeaseTTL` deadline timer on renewal errors; `checkLease()` enforces monotonic `leaseUntil` synchronously on `Ping`, `s.tx` (pre-begin AND pre-commit), `BeginOAuthTx`/`CommitOAuthTx`, and all direct `s.w` writers (`execWrite`); `markLeaseLost` closes `s.w`, fails `/readyz` with `ErrLeaseLost`, cancels `runCtx` so `privo serve` drains and exits non-zero, and skips `releaseLease` in `Close()` so the new holder's lease is never deleted | `TestWriterLeaseLossFencesWritesAndPreservesNewHolder`, `TestWriterLeaseLossOnPersistentErrorAndRecoveryOnTransientError`, `TestInFlightTransactionRollsBackOnLeaseLoss`, `TestExpiredLocalLeaseFencesSynchronouslyBeforeHeartbeat`, `TestWriterLeaseLossConcurrentStress`, `TestLeaseLostDrainsAndExitsNonZero` (acceptance) | A single SQL statement already inside SQLite's C/Go driver at the exact instant `LeaseTTL` expires is serialized by SQLite's file lock; once it returns, pre-commit `checkLease()` rolls back transactions and `s.w.Close()` blocks all subsequent writes |
+| Operator mounts `PRIVO_DATA_DIR` on NFS/EFS/SMB/CIFS/CephFS or symlinks `privo.db` onto NFS | Two nodes or WAL `-shm` mapping on a network filesystem corrupts `privo.db` silently | `localFSCheck(dir)` inspects `statfs(2)` (`f_type` magic on Linux, `f_fstypename` + `MNT_LOCAL` on macOS) and `rejectSymlink` rejects symlinked `privo.db`/`-wal`/`-shm` in `openDB` and `Restore`, failing closed with `ErrNetworkFilesystem` before opening SQLite | `TestClassifyLinuxFSMagic`, `TestClassifyFSTypeName`, `TestCheckLocalFS`, `TestNetworkFSRefusedByOpenAndRestore`, `TestSymlinkedDatabaseFilesRefused` | FUSE-based network mounts on Linux report `FUSE_SUPER_MAGIC` (`0x65735546`) rather than a network magic, and non-Linux/Darwin targets have a no-op stub |
+| Exact-second timestamp boundary in SQLite lexical comparisons | `RFC3339Nano` omits `.000000000` on whole seconds; ASCII `'Z'` (90) > `'.'` (46), causing `2026-01-01T00:00:00Z > 2026-01-01T00:00:00.5Z` in SQLite `WHERE`/`ORDER BY` (stale lease/session/token/approval expiry checks and audit ordering) | `ts(t)` emits fixed-width 30-char UTC (`2006-01-02T15:04:05.000000000Z`); `parseTS` stays `RFC3339Nano`-compatible for legacy rows and sealed audit chain hashes | `TestTimestampFixedWidthLexicalOrdering`, `TestTimestampAuditChainCompatibility`, `TestSealAndVerifyWholeSecondAndLegacyTimestamps`, `FuzzTimestampOrdering` | Legacy rows written by older binaries on exact whole seconds retain the pre-existing 999ms boundary until overwritten or expired |
+| Short-lived CLI tool (`OpenShared`) racing with live gateway | `OpenShared` closing and deleting the active server's lease row, or misreporting lease loss | `OpenShared` leaves `holder == ""`, skips heartbeat and `releaseLease`, and keeps `LeaseErr() == nil` | `TestOpenSharedDoesNotDisturbWriterLease` | None |
+| Graceful shutdown while OAuth pruner is running | `authServer.Prune` goroutine outlives `st.Close()` and races against closed SQLite pools | `cmd/privo/serve.go` tracks both `site.Run` and `authServer.Prune` in `siteWG` and joins `siteWG.Wait()` before `defer st.Close()` | `TestLeaseLostDrainsAndExitsNonZero` (acceptance, with `PRIVO_OAUTH_SERVER=true`) | None |
+
+### Tasks
+- [x] Fixed-width UTC timestamp layout (`tsLayout = "2006-01-02T15:04:05.000000000Z"`) in `internal/store/store.go`
+- [x] Fail-fast writer lease loss detection (`RowsAffected() == 0`, `RowsAffected` error handling, hard `LeaseTTL` deadline timer, monotonic `leaseUntil` pre-begin/pre-commit/direct-write fencing via `checkLease()`/`execWrite()`), structural write fencing (`s.w.Close()`), `/readyz` failure (`Ping`), `privo serve` drain + non-zero exit
+- [x] Network filesystem refusal (`statfs` on Linux & Darwin + `MNT_LOCAL` + symlink rejection on `privo.db`/`-wal`/`-shm`) in `openDB` and `Restore`
+- [x] Join `authServer.Prune` goroutine via `siteWG` before `defer st.Close()` in `cmd/privo/serve.go`
+- [x] Unit, adversarial, fault-injection, fuzz, and `-race` tests in `internal/store/persistence_test.go` and `internal/audit/chain_test.go`
+- [x] Real-binary acceptance test `TestLeaseLostDrainsAndExitsNonZero` in `test/acceptance/persistence_test.go`
+- [x] Independent security review & single-check mutation audit in `docs/reviews/2026-12-17-boundary-5-persistence-sqlite-reliability-security-review.md`
