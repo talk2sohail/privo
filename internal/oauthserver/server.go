@@ -115,9 +115,22 @@ type Server struct {
 // with: public addresses only (the egress policy), five seconds, and no
 // redirect followed, so a document is what its own address serves.
 func NewDocumentClient(p egress.Policy) *http.Client {
-	c := egress.NewClient(egress.Options{Policy: p, Timeout: docTimeout, DialTimeout: docTimeout})
-	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return c
+	return NewDocumentClientWithOptions(egress.Options{Policy: p})
+}
+
+// NewDocumentClientWithOptions returns the HTTP client for AI client metadata
+// documents, inheriting corporate TLS RootCAs and Proxy from o while always
+// enforcing empty egress allow lists and empty NoProxy (public destinations
+// only), five-second timeout, and no redirects (review of 2026-11-15, S-05;
+// Boundary 4 review E-04).
+func NewDocumentClientWithOptions(o egress.Options) *http.Client {
+	o.Policy = egress.Policy{}   // never inherit PRIVO_EGRESS_ALLOW_CIDRS or PRIVO_EGRESS_ALLOW_HOSTS
+	o.NoProxy = egress.NoProxy{} // public CIMD docs never need internal NO_PROXY bypass
+	o.Timeout = docTimeout
+	o.DialTimeout = docTimeout
+	o.ResponseHeaderTimeout = docTimeout
+	o.MaxRedirects = -1
+	return egress.NewClient(o)
 }
 
 // New builds the server. It reads the signing secret, and makes and stores

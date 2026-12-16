@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"privo.club/privo/internal/egress"
 	"privo.club/privo/internal/token"
 )
 
@@ -61,6 +62,18 @@ type Config struct {
 	RetryBase, RetryMax time.Duration
 	// EgressAllow lists non-public CIDRs operators allow (PRIVO_EGRESS_ALLOW_CIDRS).
 	EgressAllow string
+	// EgressAllowHosts lists scoped internal host:port targets operators allow
+	// without opening an entire CIDR (PRIVO_EGRESS_ALLOW_HOSTS).
+	EgressAllowHosts []egress.AllowedHost
+	// EgressProxy is an optional explicit corporate outbound HTTP/HTTPS proxy
+	// (PRIVO_EGRESS_PROXY). Ambient HTTP_PROXY/HTTPS_PROXY are always ignored.
+	EgressProxy *url.URL
+	// EgressNoProxy lists hosts, domain suffixes, or CIDRs that bypass
+	// EgressProxy and connect directly (PRIVO_EGRESS_NO_PROXY).
+	EgressNoProxy egress.NoProxy
+	// CACertFile is an optional PEM bundle of private/corporate root CAs
+	// appended to the system pool for outbound TLS (PRIVO_CA_CERT_FILE).
+	CACertFile string
 	// TrustedProxies are the reverse proxies in front of Privo
 	// (PRIVO_TRUSTED_PROXIES, CIDRs), so per-address limits count the client
 	// named in X-Forwarded-For and not the proxy.
@@ -164,6 +177,38 @@ func Load(getenv func(string) string) (Config, error) {
 			"it is for development only. Set PRIVO_INSECURE_LOCAL_RUNNER=i-understand to use it"))
 	}
 	cfg.EgressAllow = getenv("PRIVO_EGRESS_ALLOW_CIDRS")
+	if cfg.EgressAllow != "" {
+		if _, err := egress.ParseAllowList(cfg.EgressAllow); err != nil {
+			errs = append(errs, fmt.Errorf("PRIVO_EGRESS_ALLOW_CIDRS: %w", err))
+		}
+	}
+	if v := getenv("PRIVO_EGRESS_ALLOW_HOSTS"); v != "" {
+		hosts, err := egress.ParseAllowHosts(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("PRIVO_EGRESS_ALLOW_HOSTS: %w", err))
+		} else {
+			cfg.EgressAllowHosts = hosts
+		}
+	}
+	if v := getenv("PRIVO_EGRESS_PROXY"); strings.TrimSpace(v) != "" {
+		pu, err := egress.ParseProxyURL(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("PRIVO_EGRESS_PROXY: %w", err))
+		} else {
+			cfg.EgressProxy = pu
+		}
+	}
+	if v := getenv("PRIVO_EGRESS_NO_PROXY"); strings.TrimSpace(v) != "" {
+		np, err := egress.ParseNoProxy(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("PRIVO_EGRESS_NO_PROXY: %w", err))
+		} else {
+			cfg.EgressNoProxy = np
+		}
+	}
+	if v := strings.TrimSpace(getenv("PRIVO_CA_CERT_FILE")); v != "" {
+		cfg.CACertFile = v
+	}
 	for _, part := range strings.Split(getenv("PRIVO_TRUSTED_PROXIES"), ",") {
 		if part = strings.TrimSpace(part); part == "" {
 			continue

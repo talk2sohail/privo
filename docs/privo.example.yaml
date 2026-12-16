@@ -46,8 +46,17 @@
 #upstream_refresh_gap: 5s
 #upstream_retry_base: 2s
 #upstream_retry_max: 30s
-# Internal networks that remote servers may use (self-hosted only).
-#egress_allow_cidrs: 10.0.0.0/8
+# Internal networks or scoped host:port targets that remote servers may use
+# (self-hosted only; cloud metadata endpoints remain unconditionally refused).
+#egress_allow_cidrs: 10.20.0.15/32
+#egress_allow_hosts: mcp.corp.internal:8443,10.20.0.15:8080
+# Optional corporate outbound HTTP/HTTPS proxy (ambient HTTP_PROXY/HTTPS_PROXY
+# env vars are ignored). No credentials in URL; bypass list accepts hosts,
+# .domain suffixes, or CIDRs.
+#egress_proxy: http://proxy.corp.internal:3128
+#egress_no_proxy: .corp.internal,10.20.0.0/16
+# Optional PEM bundle of corporate/private root CAs appended to system roots.
+#ca_cert_file: /run/secrets/corp-root-ca.pem
 
 # Reverse proxies in front of Privo (CIDRs), so per-address limits count the
 # client named in X-Forwarded-For. Coolify's Traefik runs on Docker networks.

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"privo.club/privo/internal/egress"
 	"privo.club/privo/internal/store"
 )
 
@@ -254,5 +255,27 @@ func TestVerifyChecksTheStoredSubjectAndResource(t *testing.T) {
 				t.Fatal("an access token whose stored session does not match its grant was accepted")
 			}
 		})
+	}
+}
+
+// Boundary 4 (S-05 invariant): NewDocumentClientWithOptions must ALWAYS wipe
+// Policy.Allow and Policy.AllowHosts so AI client metadata fetches can never
+// reach internal servers permitted for upstreams.
+func TestNewDocumentClientIgnoresAllowLists(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	allowCIDRs, _ := egress.ParseAllowList("127.0.0.0/8")
+	allowHosts, _ := egress.ParseAllowHosts(u.Host)
+
+	c := NewDocumentClientWithOptions(egress.Options{
+		Policy: egress.Policy{Allow: allowCIDRs, AllowHosts: allowHosts},
+	})
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	if _, err := c.Do(req); err == nil {
+		t.Fatalf("NewDocumentClientWithOptions reached loopback %s despite forced empty policy", srv.URL)
 	}
 }

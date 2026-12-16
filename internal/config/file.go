@@ -166,6 +166,8 @@ func Describe(env func(string) string, file FileValues) []Entry {
 			if e.Source != SourceDefault {
 				e.Value = "set"
 			}
+		} else if s.Name == "PRIVO_EGRESS_PROXY" && strings.Contains(e.Value, "@") {
+			e.Value = "[redacted: credentials not supported]"
 		}
 		rows = append(rows, e)
 	}
