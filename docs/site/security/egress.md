@@ -10,7 +10,10 @@ behind a reverse proxy.
 The design is
 [ADR 0008](https://github.com/talk2sohail/privoclub/blob/main/docs/adr/0008-egress-and-ssrf.md).
 The outbound client has been there from the first release;
-`PRIVO_TRUSTED_PROXIES` arrived in 0.8.0.
+`PRIVO_TRUSTED_PROXIES` arrived in 0.8.0; unconditional cloud-metadata blocking,
+`PRIVO_EGRESS_ALLOW_HOSTS`, `PRIVO_EGRESS_PROXY`, `PRIVO_EGRESS_NO_PROXY`,
+`PRIVO_CA_CERT_FILE`, and aligned upstream `ResponseHeaderTimeout` arrived in
+0.21.0.
 
 ## How requests are checked
 
@@ -22,12 +25,18 @@ metadata documents.
   also defeats DNS rebinding: a name that pointed somewhere public when the
   server was added, and somewhere private later, is still caught.
 - Redirects are checked hop by hop: never to another host, never from
-  `https` to `http`, and at most three (one for sign-in requests).
-- It ignores `HTTP_PROXY` and `HTTPS_PROXY`: a proxy would hide the real
-  destination from the check.
-- It gives up after 10 seconds to connect or to finish TLS, and after 60
-  seconds waiting for a reply's headers. The limits on servers' replies are
-  the `PRIVO_UPSTREAM_*` settings in the
+  `https` to `http`, never with embedded credentials (`user:pass@`), and at
+  most three (one for sign-in requests).
+- Ambient `HTTP_PROXY` and `HTTPS_PROXY` environment variables are always
+  ignored. Corporate VPCs that require an outbound proxy can opt in explicitly
+  with `PRIVO_EGRESS_PROXY` (and optional `PRIVO_EGRESS_NO_PROXY`); Privo still
+  validates target destinations before forwarding to the proxy.
+- It enforces TLS 1.2+ on every HTTPS connection, gives up after 10 seconds to
+  connect or to finish TLS, caps metadata/sign-in response headers at 60
+  seconds, and aligns upstream MCP `ResponseHeaderTimeout` with
+  `PRIVO_UPSTREAM_CALL_TIMEOUT` (default 10 minutes) so long-running tool calls
+  do not abort prematurely. The limits on servers' replies are the
+  `PRIVO_UPSTREAM_*` settings in the
   [configuration reference](../installation/configuration.md).
 
 When a server is added, its address must be `http` or `https`, with no user
@@ -58,27 +67,69 @@ IPv4 address.
 
 ## Allowing an internal server
 
-On a self-hosted install, an MCP server on your own network needs its range
-allowed. Set `PRIVO_EGRESS_ALLOW_CIDRS` to a comma-separated list of CIDRs,
-the narrowest that work, and restart Privo. For example, one in-house server
-at a private address:
+On a self-hosted install, prefer **`PRIVO_EGRESS_ALLOW_HOSTS`** (0.21.0) over a
+broad CIDR when allowing an in-house MCP server:
+
+```sh
+PRIVO_EGRESS_ALLOW_HOSTS=mcp.corp.internal:8443,10.20.0.15:8080
+```
+
+Each entry must be an explicit `host:port` (no wildcards). Privo permits
+private, loopback, and carrier-grade NAT addresses **only** when the dial
+target matches that exact `host:port`, defeating DNS rebinding from unrelated
+hostnames that resolve to the same internal IP. Link-local, multicast,
+unspecified, and cloud metadata addresses remain refused.
+
+When a whole internal subnet is required (for example a dynamic internal pool
+or GitHub Enterprise Server), set `PRIVO_EGRESS_ALLOW_CIDRS` to the narrowest
+CIDRs that work and restart Privo:
 
 ```sh
 PRIVO_EGRESS_ALLOW_CIDRS=10.20.0.15/32
 ```
 
-A GitHub Enterprise Server at a private address needs its range here too.
+Catch-all `/0` prefixes (`0.0.0.0/0`, `::/0`) are rejected at startup, and
+cloud instance metadata endpoints (`169.254.169.254`, `169.254.170.2`,
+`169.254.169.253`, `100.100.100.200`, `fd00:ec2::254`) are refused
+**unconditionally**, even if an allowed CIDR or host covers their surrounding
+range.
 
 !!! warning
-    An allowed range is checked before the list above, so it opens whatever
-    it covers, even loopback or the cloud metadata range. Every admin who adds
-    a server can then reach what is in it, and so can a server that names an
-    address there in its sign-in metadata. Allow single addresses (`/32`)
-    where you can, and never `127.0.0.0/8` or `169.254.0.0/16`.
+    Prefer `PRIVO_EGRESS_ALLOW_HOSTS` or `/32` CIDRs over broad RFC 1918 ranges
+    such as `10.0.0.0/8`. Every admin who adds a server can reach whatever an
+    allowed CIDR covers, and so can a server that names an address there in its
+    sign-in metadata.
 
-AI clients' metadata documents never use the allowed ranges: a client that
-has not signed in yet chooses that address. Privo fetches them from public
-addresses only, within five seconds, and follows no redirect.
+AI clients' metadata documents never use `PRIVO_EGRESS_ALLOW_CIDRS`,
+`PRIVO_EGRESS_ALLOW_HOSTS`, or `PRIVO_EGRESS_NO_PROXY`: a client that has not
+signed in yet chooses that address. Privo fetches them from public addresses
+only, within five seconds, and follows no redirect. If you enable
+`PRIVO_EGRESS_PROXY`, avoid combining it with `PRIVO_OAUTH_CLIENTS=any` unless
+your corporate proxy also blocks internal and metadata destinations on its
+egress side (split-DNS hostnames unresolvable locally are resolved by the
+proxy).
+
+## Corporate outbound proxy and private Root CAs
+
+*Arrived in 0.21.0.*
+
+For private subnets that block direct internet egress or use an internal CA:
+
+- **`PRIVO_EGRESS_PROXY`**: set to `http://proxy.corp.internal:3128` or
+  `https://proxy.corp.internal:8443` (embedded credentials are rejected so
+  proxy passwords never enter config output or logs). Privo still validates
+  every target URL and redirect hop (blocking cloud metadata hostnames/IPs,
+  obfuscated IPv4 literals, `localhost`, and any private IP resolved by local
+  DNS) before forwarding to the proxy. Configure your corporate proxy to also
+  block internal/metadata destinations on its egress side for split-DNS
+  hostnames that only the proxy can resolve.
+- **`PRIVO_EGRESS_NO_PROXY`**: comma-separated exact hosts, `.domain` suffixes,
+  or CIDRs that bypass `PRIVO_EGRESS_PROXY` and connect directly (still
+  subject to full dial-time SSRF checks). Wildcard `*` is refused.
+- **`PRIVO_CA_CERT_FILE`**: path to a PEM-encoded corporate or private Root CA
+  bundle appended to the host's system trust store for all outbound TLS
+  connections. Startup fails closed if the file is unreadable or contains no
+  valid PEM certificates.
 
 ## Behind a reverse proxy
 

@@ -31,19 +31,28 @@ endpoints, the database, the runner, the Coolify host).
 - In-house servers on private networks need an explicit allow entry on
   self-hosted installs; the error message says how.
 
-## As built (0.20.0, 2026-11-26)
+## As built (0.21.0, 2026-12-17)
 
 For operators: [Outbound requests (egress)](https://docs.privo.club/security/egress/).
 
 - Built as decided (`internal/egress`). It also refuses carrier-grade NAT,
-  documentation and benchmarking ranges, NAT64, 6to4 and Teredo, and ignores
-  environment proxies. Redirects stay on the same host, at most three, one
-  for sign-in requests.
-- AI clients' metadata documents use no allowed range, whatever
-  `PRIVO_EGRESS_ALLOW_CIDRS` says (review of 2026-11-15, S-05), and follow
-  no redirect.
-- An allowed range is checked before the refused ones, so it can open
-  loopback or link-local addresses; the page warns against that.
-- Not built: blocked attempts as audit events, and the runner's proxy (ADR
-  0007). The 422 for a refused server names the address and the reason, not
-  how to allow it; the page does.
+  documentation and benchmarking ranges, NAT64, 6to4 and Teredo, obfuscated
+  IPv4 literals, IPv6 zone identifiers, and ignores ambient environment proxies.
+  Redirects stay on the same host, never carry credentials or downgrade
+  https->http, at most three, one for sign-in requests.
+- AI clients' metadata documents use no allowed CIDR or allowed host, whatever
+  `PRIVO_EGRESS_ALLOW_CIDRS` or `PRIVO_EGRESS_ALLOW_HOSTS` says (review of
+  2026-11-15, S-05), and follow no redirect.
+- Cloud metadata endpoints (`169.254.169.254`, `169.254.170.2`,
+  `169.254.169.253`, `100.100.100.200`, `fd00:ec2::254`) are refused
+  unconditionally before any allow list is consulted, and catch-all `/0`
+  CIDRs are rejected at startup (0.21.0).
+- Self-hosted enterprise deployments can scope internal servers by exact
+  `host:port` (`PRIVO_EGRESS_ALLOW_HOSTS`), opt into an explicit SSRF-checked
+  corporate proxy (`PRIVO_EGRESS_PROXY` / `PRIVO_EGRESS_NO_PROXY`), trust a
+  corporate Root CA bundle (`PRIVO_CA_CERT_FILE`), and run long MCP tool calls
+  with `ResponseHeaderTimeout` aligned to `PRIVO_UPSTREAM_CALL_TIMEOUT`
+  (0.21.0).
+- Not built: the runner's proxy (ADR 0007); blocked attempts as audit events
+  are tracked in #85. The 422 for a refused server names the address and the
+  reason, not how to allow it; the page does.

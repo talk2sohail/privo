@@ -2075,3 +2075,56 @@ deliberate: they show how Privo is checked.
   protection, Dependabot alerts; a ruleset on `main` (pull request and the
   CI checks required, no force push)
 - [ ] Distribution and deployment for any team: ADR 0030
+
+## Boundary 4. Outbound egress & SSRF hardening
+Status: In progress
+
+Goal: close P0 reliability and enterprise networking/SSRF gaps in
+`internal/egress` (ADR 0008): align upstream `ResponseHeaderTimeout` with
+`PRIVO_UPSTREAM_CALL_TIMEOUT`, unconditionally hard-deny cloud metadata
+endpoints, reject catch-all `/0` allow CIDRs, add scoped `host:port`
+allowlisting (`PRIVO_EGRESS_ALLOW_HOSTS`), add private Root CA support
+(`PRIVO_CA_CERT_FILE`), and add opt-in SSRF-checked corporate proxy support
+(`PRIVO_EGRESS_PROXY`, `PRIVO_EGRESS_NO_PROXY`) while keeping ambient
+`HTTP_PROXY`/`HTTPS_PROXY` ignored.
+
+Acceptance:
+1. Cloud metadata endpoints (`169.254.169.254`, `169.254.170.2`,
+   `169.254.169.253`, `100.100.100.200`, `fd00:ec2::254`, and IPv4-mapped
+   IPv6 forms) are unconditionally blocked even if `PRIVO_EGRESS_ALLOW_CIDRS`
+   or `PRIVO_EGRESS_ALLOW_HOSTS` covers their surrounding range; `ParseAllowList`
+   rejects `/0` catch-all prefixes.
+2. `PRIVO_EGRESS_ALLOW_HOSTS` permits private/loopback/CGNAT IPs only for exact
+   `host:port` matches (no wildcards, no link-local/metadata), defeating DNS
+   rebinding from unrelated hostnames; `oauthserver.NewDocumentClientWithOptions`
+   always enforces an empty `Policy{}`.
+3. `CheckURL` and `CheckRedirect` reject obfuscated IPv4 literals
+   (`0x7f000001`, `2130706433`, `0177.0.0.1`, `127.1`), IPv6 zone IDs (`%`),
+   empty DNS answers, opaque URLs, and credentials in redirect URLs.
+4. `egress.Options.ResponseHeaderTimeout` defaults to 60s and is set to
+   `cfg.CallTimeout` for `upstream.Manager`'s MCP client so slow tool calls
+   honor `PRIVO_UPSTREAM_CALL_TIMEOUT`.
+5. `PRIVO_CA_CERT_FILE` loads a PEM CA bundle appended to the system pool (fail
+   closed if unreadable or 0 valid certs) with `MinVersion: tls.VersionTLS12`.
+6. `PRIVO_EGRESS_PROXY` + `PRIVO_EGRESS_NO_PROXY` support corporate VPC proxies
+   while ignoring ambient `HTTP_PROXY`/`HTTPS_PROXY`, forbidding embedded proxy
+   credentials, validating targets on initial requests and redirect hops before
+   proxying, and enforcing full dial-time SSRF checks for `NO_PROXY` targets.
+
+Threat note (Boundary 4 — Outbound Egress & SSRF):
+| Attacker Position | Attack Vector | Defense / Invariant | Named Test | Residual Risk |
+|---|---|---|---|---|
+| Misconfigured admin / SSRF attacker | Configure broad `PRIVO_EGRESS_ALLOW_CIDRS` (`0.0.0.0/0`, `169.254.0.0/16`, `fd00::/8`) or allow-host targeting cloud IMDS (`169.254.169.254`, `fd00:ec2::254`) | `ParseAllowList` refuses `/0` prefixes; `isCloudMetadata` runs BEFORE `Allow` and `AllowHosts` in `Check`, `CheckForHost`, `ParseProxyURL`, and `DialContext` | `TestCloudMetadataUnconditionallyBlockedDespiteAllowLists`, `TestParseAllowListRejectsCatchAll` | Non-standard provider metadata IPs outside the 5 known ranges rely on link-local blocking |
+| Hostile upstream / DNS-rebinding attacker | Register `evil.com` that resolves (or rebinds) to an internal IP permitted via `PRIVO_EGRESS_ALLOW_HOSTS` for `mcp.corp.internal:8443` | `DialContext` passes requested `host:port` to `CheckForHost`; `evil.com:8443` is not in `AllowHosts` so the resolved private IP is refused at dial time | `TestScopedAllowHostsDefeatsDNSRebindingAndRejectsWrongPort` | `PRIVO_EGRESS_ALLOW_CIDRS` still trusts all hosts resolving into an allowed CIDR (documented: prefer `ALLOW_HOSTS`) |
+| Unauthenticated AI client (CIMD) | Supply `client_id` URL targeting an internal server permitted by `PRIVO_EGRESS_ALLOW_CIDRS` or `PRIVO_EGRESS_ALLOW_HOSTS` | `NewDocumentClientWithOptions` overwrites `o.Policy = egress.Policy{}` and `o.NoProxy = egress.NoProxy{}` and disables redirects while inheriting only `RootCAs`/`Proxy` | `TestNewDocumentClientIgnoresAllowLists` | With `PRIVO_EGRESS_PROXY` + `PRIVO_OAUTH_CLIENTS=any`, split-DNS hostnames resolvable only on the corporate proxy rely on the proxy's own egress ACL (documented in `egress.md`) |
+| Hostile URL / redirect / parser attacker | Use obfuscated IPv4 (`0x7f000001`, `2130706433`, `0177.0.0.1`, `127.1`), trailing dots (`169.254.169.254.`, `0xa9fea9fe.`), IPv4-compatible/SIIT/site-local IPv6 (`::169.254.169.254`, `::ffff:0:169.254.169.254`, `fec0::1`), IPv6 `%eth0` zone, empty DNS answer, `https->http` downgrade, cross-host redirect, or `https://u:p@host/` redirect | `CheckURL`, `CheckRedirect`, `normalizeHost`, `nonPublic` (require global IPv6 `2000::/3`), and `proxyPolicyRT` explicitly reject all of these fail-closed | `TestCheckURLAndRedirectHostileInputs`, `TestNonGlobalAndEmbeddedIPv6Blocked`, `TestRedirectHTTPSDowngradeBlocked`, `TestProxiedDNSValidationFailClosedAndSplitDNS`, `FuzzEgressParsersAndCheckURL` | None |
+| Compromised environment / SSRF via proxy | Set ambient `HTTP_PROXY`/`HTTPS_PROXY` env vars, abuse configured `PRIVO_EGRESS_PROXY` to reach `169.254.169.254`, `127.0.0.1`, `metadata.google.internal`, `localhost`, trailing-dot/obfuscated IPs, private local DNS targets, `SERVFAIL` DNS errors, or redirect to IMDS | Ambient `HTTP_PROXY`/`HTTPS_PROXY` are strictly ignored (`Proxy: nil`); explicit `PRIVO_EGRESS_PROXY` runs `proxyPolicyRT` on initial requests & redirects (failing open ONLY on `IsNotFound` NXDOMAIN), blocks IMDS on proxy dial, refuses embedded proxy credentials without leaking them, and supports HTTPS `CONNECT` | `TestAmbientEnvProxyIgnored`, `TestExplicitProxyEnforcesSSRFAndNoProxy`, `TestProxiedDNSValidationFailClosedAndSplitDNS`, `TestHTTPSConnectTunnelThroughCorporateProxy`, `TestEgressConfigValidation` | Split-DNS public names unresolvable inside a private VPC are resolved by the corporate proxy; operators must enforce egress ACLs on the proxy too |
+| MITM / TLS downgrade / broken CA mount | Force TLS < 1.2 or mount a directory/FIFO/oversized/corrupt `PRIVO_CA_CERT_FILE` | `TLSClientConfig.MinVersion = tls.VersionTLS12` always set; `LoadRootCAs` requires regular file `<= 4 MiB` and valid PEM; private CA verified against real TLS server & binary | `TestCustomRootCABundleAndTLS12Minimum`, `TestResponseHeaderTimeoutConfigurable`, `TestEgressRealBinaryScopedAllowHostAndCustomCA` | Compromised corporate CA in `PRIVO_CA_CERT_FILE` can sign any domain (inherent to trusting a custom Root CA) |
+
+### Tasks
+- [x] Unconditional cloud metadata hard-deny + reject `/0` CIDRs + `PRIVO_EGRESS_ALLOW_HOSTS` + non-global IPv6 blocking (`internal/egress/egress.go`)
+- [x] `ResponseHeaderTimeout` alignment + `PRIVO_CA_CERT_FILE` (`LoadRootCAs`) + TLS 1.2 minimum
+- [x] Opt-in SSRF-checked `PRIVO_EGRESS_PROXY` & `PRIVO_EGRESS_NO_PROXY` (`internal/egress/proxy.go`)
+- [x] Config registry, validation, `cmd/privo/serve.go`, `internal/oauthserver/server.go`, and docs updated
+- [x] Adversarial, fuzz (`FuzzEgressParsersAndCheckURL`), DNS stub, HTTPS `CONNECT`, and real-binary acceptance tests
+- [x] Independent security review report in `docs/reviews/2026-12-17-boundary-4-egress-ssrf-security-review.md` (0 Critical, 1 High, 3 Medium, 3 Low, 1 Info — all fixed with regression tests)

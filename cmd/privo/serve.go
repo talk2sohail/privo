@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -95,7 +96,28 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	if err != nil {
 		return err
 	}
-	policy := egress.Policy{Allow: allow}
+	var rootCAs *x509.CertPool
+	if cfg.CACertFile != "" {
+		rootCAs, err = egress.LoadRootCAs(cfg.CACertFile)
+		if err != nil {
+			return err
+		}
+	}
+	policy := egress.Policy{
+		Allow:      allow,
+		AllowHosts: cfg.EgressAllowHosts,
+		Proxy:      cfg.EgressProxy,
+		NoProxy:    cfg.EgressNoProxy,
+	}
+	baseEgress := egress.Options{
+		Policy:  policy,
+		RootCAs: rootCAs,
+		Proxy:   cfg.EgressProxy,
+		NoProxy: cfg.EgressNoProxy,
+	}
+	if cfg.EgressProxy != nil {
+		logger.Info("outbound corporate proxy enabled", "proxy", cfg.EgressProxy.Redacted())
+	}
 
 	st, err := store.Open(ctx, cfg.DataDir)
 	if err != nil {
@@ -169,11 +191,17 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	var grantSvc *grants.Service
 	var grantSource upstream.GrantSource
 	if len(webCfg.Missing(cfg.PublicURL)) == 0 && cfg.PublicURL.Path == "" {
-		oauthClient = &upstreamauth.Client{HTTP: egress.NewClient(egress.Options{Policy: policy, SameHostOnly: true, MaxRedirects: 1}), UserAgent: "privo/" + buildinfo.Version}
+		oauthOpts := baseEgress
+		oauthOpts.SameHostOnly = true
+		oauthOpts.MaxRedirects = 1
+		oauthClient = &upstreamauth.Client{HTTP: egress.NewClient(oauthOpts), UserAgent: "privo/" + buildinfo.Version}
 		grantSvc = &grants.Service{Store: st, Keys: kr, Auth: oauthClient, PublicURL: cfg.PublicURL, Logger: logger, Diagnostics: rec}
 		grantSource = grantSvc
 	}
-	mgr := upstream.New(upstream.Options{Store: st, Keys: kr, Runner: rn, HTTPClient: egress.NewClient(egress.Options{Policy: policy, SameHostOnly: true}),
+	upstreamOpts := baseEgress
+	upstreamOpts.SameHostOnly = true
+	upstreamOpts.ResponseHeaderTimeout = cfg.CallTimeout
+	mgr := upstream.New(upstream.Options{Store: st, Keys: kr, Runner: rn, HTTPClient: egress.NewClient(upstreamOpts),
 		RetryBase: cfg.RetryBase, RetryMax: cfg.RetryMax, RefreshGap: cfg.RefreshGap, MaxResponseBytes: cfg.MaxResponseBytes, Logger: logger,
 		Grants: grantSource, Diagnostics: rec})
 	defer mgr.Close()
@@ -232,9 +260,9 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 	var authServer *oauthserver.Server
 	if webCfg.OAuthServer && cfg.PublicURL != nil && cfg.PublicURL.Path == "" && len(webCfg.Missing(cfg.PublicURL)) == 0 {
 		// Client documents are public by definition: they are fetched with no
-		// private range allowed, whatever PRIVO_EGRESS_ALLOW_CIDRS lets the
-		// upstream connections reach (review of 2026-11-15, S-05).
-		clients := &oauthserver.Clients{Org: org.ID, Store: st, Policy: webCfg.OAuthClients, HTTP: oauthserver.NewDocumentClient(egress.Policy{})}
+		// private range or internal host allowed, whatever PRIVO_EGRESS_ALLOW_*
+		// lets the upstream connections reach (review of 2026-11-15, S-05).
+		clients := &oauthserver.Clients{Org: org.ID, Store: st, Policy: webCfg.OAuthClients, HTTP: oauthserver.NewDocumentClientWithOptions(baseEgress)}
 		authServer, err = oauthserver.New(ctx, oauthserver.Options{Org: org.ID, Store: st, Keys: kr, Audit: aw, Clients: clients,
 			Issuer: strings.TrimSuffix(cfg.PublicURL.String(), "/"), Registration: webCfg.OAuthRegistration,
 			TrustedProxies: cfg.TrustedProxies, Logger: logger})
@@ -249,7 +277,7 @@ func runGateway(ctx context.Context, cfg config.Config, webCfg config.Web, bs bo
 		logger.Warn("PRIVO_OAUTH_SERVER is on but web sign-in is not set up; the authorization server stays off")
 	}
 
-	site := adminSite(webCfg, cfg, policy, st, org.ID, aw, logger, siteConnections{grants: grantSvc, oauth: oauthClient, upstream: mgr, api: api, keys: kr, authServer: authServer})
+	site := adminSite(webCfg, cfg, baseEgress, st, org.ID, aw, logger, siteConnections{grants: grantSvc, oauth: oauthClient, upstream: mgr, api: api, keys: kr, authServer: authServer})
 	siteCtx, stopSite := context.WithCancel(ctx)
 	siteDone := make(chan struct{})
 	go func() { site.Run(siteCtx, 10*time.Minute); close(siteDone) }()
@@ -413,7 +441,7 @@ func pruneEvery(ctx context.Context, every time.Duration, logger *slog.Logger, w
 
 // adminSite builds the admin website (ADR 0016). With anything missing it is
 // still returned, off: it answers 503 and says which settings to add.
-func adminSite(webCfg config.Web, cfg config.Config, policy egress.Policy, st *store.Store, org store.OrgID, aw *audit.Writer, logger *slog.Logger, conn siteConnections) *web.Server {
+func adminSite(webCfg config.Web, cfg config.Config, baseEgress egress.Options, st *store.Store, org store.OrgID, aw *audit.Writer, logger *slog.Logger, conn siteConnections) *web.Server {
 	opts := web.Options{Store: st, Org: org, Audit: aw, Logger: logger, PublicURL: cfg.PublicURL, App: webapp.Dist(),
 		IdleTimeout: webCfg.IdleTimeout, MaxAge: webCfg.MaxAge, Missing: webCfg.Missing(cfg.PublicURL)}
 	if conn.grants != nil && conn.oauth != nil && conn.upstream != nil {
@@ -429,8 +457,11 @@ func adminSite(webCfg config.Web, cfg config.Config, policy egress.Policy, st *s
 		opts.AuthServer = conn.authServer
 	}
 	if len(opts.Missing) == 0 {
+		ghOpts := baseEgress
+		ghOpts.SameHostOnly = true
+		ghOpts.MaxRedirects = 1
 		opts.GitHub = &githubauth.Client{ClientID: webCfg.ClientID, ClientSecret: webCfg.ClientSecret.Reveal(), BaseURL: webCfg.BaseURL, APIURL: webCfg.APIURL, OrgIDs: webCfg.OrgIDs,
-			HTTP: egress.NewClient(egress.Options{Policy: policy, SameHostOnly: true, MaxRedirects: 1})}
+			HTTP: egress.NewClient(ghOpts)}
 	}
 	site := web.New(opts)
 	if len(opts.Missing) > 0 {
