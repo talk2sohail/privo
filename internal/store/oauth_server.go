@@ -91,9 +91,12 @@ func (s *Store) BeginOAuthTx(ctx context.Context) (context.Context, error) {
 	if _, ok := ctx.Value(oauthTxKey{}).(*sql.Tx); ok {
 		return nil, errors.New("store: an OAuth transaction is already open")
 	}
+	if err := s.checkLease(); err != nil {
+		return nil, err
+	}
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, s.writeErr(err)
 	}
 	return context.WithValue(ctx, oauthTxKey{}, tx), nil
 }
@@ -104,7 +107,11 @@ func (s *Store) CommitOAuthTx(ctx context.Context) error {
 	if !ok {
 		return errors.New("store: no OAuth transaction to commit")
 	}
-	return tx.Commit()
+	if err := s.checkLease(); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return s.writeErr(tx.Commit())
 }
 
 // RollbackOAuthTx rolls the transaction ctx carries back. Rolling back twice,
@@ -547,7 +554,7 @@ func (s *Store) OAuthSigningKey(ctx context.Context, org OrgID) (uint32, []byte,
 // one. The caller reads it back: of two processes starting together, both
 // then use the one that was stored first.
 func (s *Store) CreateOAuthSigningKey(ctx context.Context, org OrgID, version uint32, sealed []byte, now time.Time) error {
-	_, err := s.w.ExecContext(ctx, `INSERT INTO oauth_keys (org_id, key_version, secret, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (org_id) DO NOTHING`,
+	_, err := s.execWrite(ctx, `INSERT INTO oauth_keys (org_id, key_version, secret, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (org_id) DO NOTHING`,
 		org, version, sealed, ts(now))
 	return err
 }

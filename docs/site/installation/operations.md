@@ -67,6 +67,23 @@ The restore is tested end to end with the real binary (`test/acceptance`:
 `TestRestoreWithTheWrongKeyRefusesToStart`). Do one drill into a scratch
 directory (`--force` is not needed there) before you rely on it.
 
+## Storage and writer lease
+
+Privo runs SQLite in WAL mode on a single writer connection and requires a
+local filesystem for `PRIVO_DATA_DIR` (local disk, Docker volume, or block
+storage such as EBS/PD). Starting or restoring onto a network or distributed
+filesystem (`NFS`/`EFS`, `SMB`/`CIFS`, `CephFS`, `GPFS`, `Lustre`, `9P`) is
+refused at startup because POSIX byte-range locks and WAL shared memory are
+unsafe across network mounts.
+
+A running gateway holds a database writer lease renewed every 5 seconds
+(`LeaseTTL = 15s`). A second gateway pointing at the same data directory
+refuses to start while the lease is active. If a stalled process loses its
+lease (another process took ownership or renewal fails past `LeaseTTL`), the
+gateway immediately fences off all database writes, fails `/readyz`, drains
+in-flight requests, and exits non-zero so the orchestrator can restart it
+cleanly.
+
 ## Upgrades
 
 A migration runs by itself on the first start of a new image. **Take a backup

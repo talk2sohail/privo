@@ -59,7 +59,7 @@ type ApprovalBinding struct {
 
 // CreateApproval stores a pending approval.
 func (s *Store) CreateApproval(ctx context.Context, org OrgID, a Approval) error {
-	_, err := s.w.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		INSERT INTO approvals (org_id, id, requester_id, requester_name, requester_person, requester_user_id, server_id, server_alias, tool, args_digest, args, reason, rule_id, pin_hash, status, created_at, expires_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
 		ON CONFLICT DO NOTHING`,
@@ -71,7 +71,7 @@ func (s *Store) CreateApproval(ctx context.Context, org OrgID, a Approval) error
 // ExpireStale marks open approvals of a binding whose time has passed as
 // expired and drops their stored arguments, so they stop blocking the binding.
 func (s *Store) ExpireStale(ctx context.Context, org OrgID, b ApprovalBinding, now time.Time) error {
-	_, err := s.w.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		UPDATE approvals SET status = 'expired', args = x''
 		WHERE org_id = ? AND requester_id = ? AND server_id = ? AND tool = ? AND args_digest = ?
 		  AND status IN ('pending', 'approved', 'denied') AND expires_at <= ?`,
@@ -90,7 +90,7 @@ func (s *Store) CountPending(ctx context.Context, org OrgID, requesterID string,
 
 // RestoreApproval undoes a consume when the call could not start.
 func (s *Store) RestoreApproval(ctx context.Context, org OrgID, id string) error {
-	_, err := s.w.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		UPDATE approvals SET status = 'approved', consumed_at = NULL WHERE org_id = ? AND id = ? AND status = 'consumed'`, org, id)
 	return err
 }
@@ -133,6 +133,9 @@ func (s *Store) GetApproval(ctx context.Context, org OrgID, id string) (Approval
 // approval for a binding. A denial stands until it expires, so retrying the
 // identical call does not ask again.
 func (s *Store) OpenApproval(ctx context.Context, org OrgID, b ApprovalBinding, now time.Time) (Approval, error) {
+	if err := s.checkLease(); err != nil {
+		return Approval{}, err
+	}
 	a, err := scanApproval(s.w.QueryRowContext(ctx, `
 		SELECT `+approvalCols+` FROM approvals
 		WHERE org_id = ? AND requester_id = ? AND server_id = ? AND tool = ? AND args_digest = ?
@@ -142,13 +145,13 @@ func (s *Store) OpenApproval(ctx context.Context, org OrgID, b ApprovalBinding, 
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
-	return a, err
+	return a, s.writeErr(err)
 }
 
 // ConsumeApproval atomically marks an approved, unexpired approval as used.
 // It returns false when another call consumed it first or it is not approved.
 func (s *Store) ConsumeApproval(ctx context.Context, org OrgID, id string, now time.Time) (bool, error) {
-	res, err := s.w.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		UPDATE approvals SET status = 'consumed', consumed_at = ?
 		WHERE org_id = ? AND id = ? AND status = 'approved' AND consumed_at IS NULL AND expires_at > ?`,
 		ts(now), org, id, ts(now))
@@ -164,7 +167,7 @@ func (s *Store) DecideApproval(ctx context.Context, org OrgID, id, status, by st
 	if status != ApprovalApproved && status != ApprovalDenied && status != ApprovalWithdrawn {
 		return false, errors.New("store: invalid approval decision")
 	}
-	res, err := s.w.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		UPDATE approvals SET status = ?, decided_by = ?, decided_at = ?
 		WHERE org_id = ? AND id = ? AND status = 'pending' AND expires_at > ?`,
 		status, by, ts(now), org, id, ts(now))
@@ -208,7 +211,7 @@ func (s *Store) ListApprovals(ctx context.Context, org OrgID, status string, lim
 // PurgeArguments drops the stored arguments of an approval that can no
 // longer run (consumed, denied or expired).
 func (s *Store) PurgeArguments(ctx context.Context, org OrgID, id string) error {
-	_, err := s.w.ExecContext(ctx, `UPDATE approvals SET args = x'' WHERE org_id = ? AND id = ? AND status <> 'pending' AND status <> 'approved'`, org, id)
+	_, err := s.execWrite(ctx, `UPDATE approvals SET args = x'' WHERE org_id = ? AND id = ? AND status <> 'pending' AND status <> 'approved'`, org, id)
 	return err
 }
 
@@ -313,7 +316,7 @@ func (s *Store) WithdrawApproval(ctx context.Context, org OrgID, id, userID, by 
 	if userID == "" {
 		return false, nil
 	}
-	res, err := s.w.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		UPDATE approvals SET status = 'withdrawn', decided_by = ?, decided_at = ?, args = x''
 		WHERE org_id = ? AND id = ? AND status = 'pending' AND expires_at > ?
 		  AND requester_id IN (SELECT id FROM api_tokens WHERE org_id = ? AND user_id = ?)`,

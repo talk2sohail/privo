@@ -213,7 +213,15 @@ func Restore(ctx context.Context, dataDir, src string, force bool) (moved []stri
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("store: creating %s: %w", dataDir, err)
 	}
+	if err := localFSCheck(dataDir); err != nil {
+		return nil, err
+	}
 	path := filepath.Join(dataDir, dbFile)
+	for _, f := range []string{path, path + "-wal", path + "-shm"} {
+		if err := rejectSymlink(f); err != nil {
+			return nil, err
+		}
+	}
 	if fi, statErr := os.Stat(path); statErr == nil && fi.Size() > 0 {
 		held, err := writerLeaseHeld(ctx, path)
 		if err != nil {

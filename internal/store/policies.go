@@ -134,7 +134,7 @@ func (s *Store) ListPolicies(ctx context.Context, org OrgID) ([]Policy, error) {
 
 // DeletePolicy removes a rule.
 func (s *Store) DeletePolicy(ctx context.Context, org OrgID, id string) error {
-	res, err := s.w.ExecContext(ctx, `DELETE FROM policies WHERE org_id = ? AND id = ?`, org, id)
+	res, err := s.execWrite(ctx, `DELETE FROM policies WHERE org_id = ? AND id = ?`, org, id)
 	if err != nil {
 		return err
 	}

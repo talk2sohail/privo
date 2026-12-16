@@ -381,7 +381,7 @@ func (s *Store) UpdateGrantToken(ctx context.Context, org OrgID, serverID, userI
 
 // TouchGrant records a use, at most once a minute.
 func (s *Store) TouchGrant(ctx context.Context, org OrgID, serverID, userID string, now time.Time) error {
-	_, err := s.w.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		UPDATE upstream_grants SET last_used_at = ?
 		WHERE org_id = ? AND server_id = ? AND user_id = ? AND last_used_at <= ?`,
 		ts(now), org, serverID, userID, ts(now.Add(-touchEvery)))

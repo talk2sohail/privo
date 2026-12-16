@@ -94,13 +94,13 @@ type APIToken struct {
 // insert are one statement, and ErrNotFound means nothing was stored.
 func (s *Store) CreateToken(ctx context.Context, t APIToken) error {
 	if t.UserID == "" {
-		_, err := s.w.ExecContext(ctx, `
+		_, err := s.execWrite(ctx, `
 			INSERT INTO api_tokens (org_id, id, name, role, kind, person, user_id, secret_hash, created_at, expires_at)
 			VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
 			t.OrgID, t.ID, t.Name, t.Role, t.Kind, t.Person, t.SecretHash, ts(t.CreatedAt), ts(t.ExpiresAt))
 		return mapErr(err)
 	}
-	res, err := s.w.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		INSERT INTO api_tokens (org_id, id, name, role, kind, person, user_id, secret_hash, created_at, expires_at)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		WHERE EXISTS (SELECT 1 FROM users WHERE org_id = ? AND id = ? AND disabled_at IS NULL)`,
@@ -178,7 +178,7 @@ func (s *Store) ListTokens(ctx context.Context, org OrgID) ([]APIToken, error) {
 
 // RevokeToken marks a token revoked.
 func (s *Store) RevokeToken(ctx context.Context, org OrgID, id string) error {
-	res, err := s.w.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		UPDATE api_tokens SET revoked_at = ? WHERE org_id = ? AND id = ? AND revoked_at IS NULL`,
 		ts(time.Now()), org, id)
 	if err != nil {

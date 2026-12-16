@@ -27,9 +27,19 @@ server. One customer must never see another's data.
 - WAL mode, `synchronous=NORMAL`, `busy_timeout=5000`, one dedicated writer
   connection using `BEGIN IMMEDIATE`, a separate read pool, short reads (exports
   page through results).
-- A lease row with a heartbeat: a second process refuses to start, so a
-  redeploy overlap cannot run two writers.
-- Refuse network file systems.
+- Fixed-width UTC timestamps (`2006-01-02T15:04:05.000000000Z`, 30 ASCII
+  characters) so SQLite lexical comparisons (`<`, `>`, `ORDER BY`) match
+  chronological order to the nanosecond across whole-second boundaries while
+  remaining parseable as `RFC3339Nano`.
+- A lease row with a heartbeat (`LeaseTTL = 15s`): a second process refuses to
+  start so a redeploy overlap cannot run two writers. If the active writer's
+  heartbeat observes lease theft (`0` rows updated) or cannot renew before
+  `LeaseTTL` elapses, the store immediately closes its writer pool (`s.w`) to
+  fence off split-brain writes, fails `/readyz` with `ErrLeaseLost`, and
+  triggers gateway drain and non-zero process exit.
+- Refuse network and distributed filesystems (`NFS`/`EFS`, `SMB`/`CIFS`,
+  `CephFS`, `GPFS`, `Lustre`, `AFS`, `9P`, etc.) at `Open` and `Restore` via
+  `statfs(2)` so SQLite WAL never runs over unsafe network locking.
 
 ### Tenancy
 

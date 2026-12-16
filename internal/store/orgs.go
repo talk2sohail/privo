@@ -81,7 +81,7 @@ func (s *Store) OrgKeyVersion(ctx context.Context, org OrgID, version uint32) (O
 
 // InsertOrgKey stores a new key version. It fails with ErrConflict if the version exists.
 func (s *Store) InsertOrgKey(ctx context.Context, org OrgID, k OrgKey) error {
-	_, err := s.w.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		INSERT INTO org_keys (org_id, version, provider, key_ref, wrapped_dek, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)`, org, k.Version, k.Provider, k.KeyRef, k.WrappedDEK, ts(time.Now()))
 	return mapErr(err)
