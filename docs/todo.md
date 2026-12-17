@@ -2075,3 +2075,26 @@ deliberate: they show how Privo is checked.
   protection, Dependabot alerts; a ruleset on `main` (pull request and the
   CI checks required, no force push)
 - [ ] Distribution and deployment for any team: ADR 0030
+
+## Boundary 3. Data-Plane & Policy Hardening
+Status: Done
+
+Goal: harden the MCP gateway data plane, policy evaluator, and container
+healthcheck against resource exhaustion, fail-open policy corruption, and
+IPv6/readiness probe blind spots.
+
+### Threat Matrix
+
+| Attacker / Failure Position | Attack Vector / Fault | Defense / Invariant | Named Adversarial Test | Residual Risk |
+| --- | --- | --- | --- | --- |
+| Compromised or hallucinating AI client | Floods `/mcp` with thousands of hidden or nonexistent tool/prompt/resource names to spawn unbounded `recordHidden` goroutines, starve SQLite, crash workers, race shutdown, or OOM/CPU-starve `g.hidden` | `enqueueHidden` dispatches to a fixed 4-worker pool (`hiddenWorkers = 4`) behind a bounded non-blocking queue (`hiddenQueueSize = 128`, shedding excess with rate-limited warning + `HiddenDropped()` while keeping response timing constant); each worker enforces `hiddenTaskTimeout` + panic recovery (`runHiddenTask`); `Gateway.Close()` uses `sync.Once` to drain/cancel workers before `aw.Close()` and `st.Close()`; `recordHidden` reuses already-fetched `store.Access`; `firstInWindow` uses a lock-monotonic `container/list`-backed O(1) FIFO table strictly capped at `hiddenMaxKeys = 10000` | `TestEnqueueHiddenBoundsConcurrencyAndShedsFlood`, `TestEnqueueHiddenRecoversWorkerPanic`, `TestEnqueueHiddenEnforcesPerTaskTimeout`, `TestGatewayCloseDrainsAndCancelsHiddenWorkers`, `TestGatewayCloseConcurrentCallersWaitForWorkers`, `TestFirstInWindowHardCapAndO1Eviction`, `TestFirstInWindowDefaultCapAndMoveToBack`, `TestFirstInWindowConcurrentStress` | Under sustained flood above `hiddenQueueSize`, excess hidden-call audit notices are dropped (counted by `HiddenDropped()` and warned via rate-limited log) to preserve gateway availability and constant-time non-disclosure |
+| Corrupted or tampered `policy.default` setting in SQLite | `policy.default` set to `""`, `"maybe"`, or corrupted string previously caused `policy.Evaluate` to fail open to `store.ActionAllow` | `policy.Evaluate` fails closed to `store.ActionDeny` on any invalid `defaultAction` (and approval grants cannot override `deny`); `Gateway.decide` also fails closed on any unexpected `dec.Action` | `TestEvaluate`, `TestInvalidDefaultFailsClosedEvenWithGrantsAndAnnotations`, `FuzzEvaluateInvalidDefault`, `TestGatewayDecideFailsClosedOnCorruptedPolicyDefault`, `TestInvalidPolicyDefaultFailsClosedEndToEnd` (acceptance) | Unset `policy.default` continues to default to `store.ActionAllow` per ADR 0005 unless an org sets `policy.default` to `ask` or `deny` |
+| IPv6, specific-interface, or proxied container deployment | `privo healthcheck` hardcoded `http://127.0.0.1:<port>/livez` via `http.DefaultClient`, failing on `[::1]`, `[::]`, or specific bind IPs, routing through `HTTP_PROXY`, and reporting healthy while draining or DB-down | `privo healthcheck [--live]` probes `/readyz` by default (`/livez` with `--live`), maps `PRIVO_LISTEN` host/IPv6/unspecified addresses via `healthcheckTargets` (rejecting empty ports), caps per-target dial timeout at 1500ms, bypasses `HTTP_PROXY` (`Proxy: nil`), refuses HTTP redirects, and exits 2 on invalid flags | `TestHealthcheckTargets`, `TestHealthcheckProbesReadyzAndLivezAndIPv6`, `TestHealthcheckIgnoresProxyAndRefusesRedirect`, `TestHealthcheckReadyzAndLiveFlag` (acceptance) | If `:port` binds only IPv6 on an IPv6-only host, `healthcheck` tries `127.0.0.1` first (bounded at 1500ms dial timeout) before falling back to `[::1]` within the 3s budget |
+
+### Tasks
+- [x] Fail closed to `store.ActionDeny` on invalid `defaultAction` in `internal/policy/policy.go` and add explicit `default:` fail-closed branch in `Gateway.decide`
+- [x] Replace raw `go g.recordHidden(...)` with bounded 4-worker pool (`enqueueHidden`), per-task timeout + panic recovery (`runHiddenTask`), drop observability (`HiddenDropped()` + rate-limited warn), `store.Access` reuse, and `sync.Once` graceful `Gateway.Close()` wired in `cmd/privo/serve.go`
+- [x] Replace O(N) unbounded `g.hidden` map in `firstInWindow` with lock-monotonic O(1) `container/list`-backed strictly capped FIFO table (`hiddenMaxKeys = 10000`)
+- [x] Update `privo healthcheck [--live]` in `cmd/privo/main.go` for `/readyz` default, `--live`, IPv6/host/unspecified targeting, empty-port rejection, 1500ms dial cap, `Proxy: nil`, and redirect refusal
+- [x] Unit, adversarial, fault-injection, `-race`, fuzz, and real-binary acceptance tests
+- [x] Independent security review & single-check mutation audit in `docs/reviews/2026-12-18-boundary-3-data-plane-policy-hardening-security-review.md`

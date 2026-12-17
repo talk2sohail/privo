@@ -186,7 +186,7 @@ func evaluate(rules []store.Policy, req Request, defaultAction string, now time.
 			Reason: fmt.Sprintf("rule %s (%s %s on %s for %s)", best.ID, best.Action, best.Tool, best.Server, best.Subject)}, best.Priority, true
 	}
 	if !ValidAction(defaultAction) {
-		defaultAction = store.ActionAllow
+		return Decision{Action: store.ActionDeny, Reason: "invalid default action; failing closed"}, 0, false
 	}
 	if defaultAction == store.ActionAllow && declaresDestructive(req.Annotations) {
 		return Decision{Action: store.ActionAsk, Reason: "default: the tool declares itself destructive"}, 0, false
