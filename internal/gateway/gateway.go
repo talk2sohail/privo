@@ -9,6 +9,7 @@
 package gateway
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -20,10 +21,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
@@ -86,10 +89,67 @@ type Gateway struct {
 	// Telemetry records how each call went (ADR 0024); nil records nothing.
 	Telemetry *telemetry.Recorder
 
-	hiddenMu sync.Mutex
-	hidden   map[string]time.Time // last record of a hidden call, per caller, server and reason
+	hiddenMu    sync.Mutex
+	hidden      map[string]*list.Element // last record of a hidden/schema event, O(1) bounded FIFO
+	hiddenOrder *list.List               // oldest at Front, newest at Back
+	hiddenCap   int                      // max tracked keys; 0 uses hiddenMaxKeys
+	now         func() time.Time         // clock override for tests; nil uses time.Now
+
+	hiddenLifeMu    sync.Mutex
+	hiddenCloseOnce sync.Once
+	hiddenCh        chan func(context.Context)
+	hiddenCancel    context.CancelFunc
+	hiddenWG        sync.WaitGroup
+	hiddenClosed    bool
+	hiddenDropped   atomic.Int64
+	hiddenTaskTTL   time.Duration // per-task timeout override for tests; 0 uses hiddenTaskTimeout
+	hiddenDrainTTL  time.Duration // drain grace override for tests; 0 uses hiddenDrainGrace
 
 	args argcheck.Checker // compiled input schemas of the tools called
+}
+
+// HiddenDropped returns the number of background hidden-call audit tasks
+// dropped because the bounded queue was saturated under flood.
+func (g *Gateway) HiddenDropped() int64 {
+	return g.hiddenDropped.Load()
+}
+
+// Close stops accepting new background hidden-call audit tasks, drains queued
+// tasks briefly, cancels any remaining work after hiddenDrainGrace, and waits
+// for all worker goroutines to exit before the caller closes the store.
+// Concurrent callers all wait until shutdown finishes; subsequent calls are no-ops.
+func (g *Gateway) Close() {
+	g.hiddenCloseOnce.Do(func() {
+		g.hiddenLifeMu.Lock()
+		g.hiddenClosed = true
+		ch := g.hiddenCh
+		cancel := g.hiddenCancel
+		if ch != nil {
+			close(ch)
+		}
+		g.hiddenLifeMu.Unlock()
+		if ch == nil {
+			return
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			g.hiddenWG.Wait()
+		}()
+		grace := g.hiddenDrainTTL
+		if grace <= 0 {
+			grace = hiddenDrainGrace
+		}
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			cancel()
+			<-done
+		}
+		cancel()
+	})
 }
 
 // Handler returns the authenticated MCP HTTP handler.
@@ -260,30 +320,30 @@ func (g *Gateway) visible(ctx context.Context, p auth.Principal, kind string) ([
 // findTool locates a tool among those p's teams and pins allow, and reports
 // whether the member themselves turned it off. Admin-hidden tools always
 // return ok=false so they stay indistinguishable from unknown names.
-func (g *Gateway) findTool(ctx context.Context, p auth.Principal, public string) (upstream.Item, bool, bool, error) {
+func (g *Gateway) findTool(ctx context.Context, p auth.Principal, public string) (upstream.Item, store.Access, bool, bool, error) {
 	items, acc, err := g.allowedItems(ctx, p, upstream.KindTool)
 	if err != nil {
-		return upstream.Item{}, false, false, err
+		return upstream.Item{}, store.Access{}, false, false, err
 	}
 	for _, it := range items {
 		if PublicName(it.Alias, it.Name) == public {
-			return it, true, acc.DisabledByUser(it.ServerID, it.Name), nil
+			return it, acc, true, acc.DisabledByUser(it.ServerID, it.Name), nil
 		}
 	}
-	return upstream.Item{}, false, false, nil
+	return upstream.Item{}, acc, false, false, nil
 }
 
-func (g *Gateway) find(ctx context.Context, p auth.Principal, kind, public string) (upstream.Item, bool, error) {
-	items, err := g.visible(ctx, p, kind)
+func (g *Gateway) find(ctx context.Context, p auth.Principal, kind, public string) (upstream.Item, store.Access, bool, error) {
+	items, acc, err := g.allowedItems(ctx, p, kind)
 	if err != nil {
-		return upstream.Item{}, false, err
+		return upstream.Item{}, store.Access{}, false, err
 	}
 	for _, it := range items {
 		if PublicName(it.Alias, it.Name) == public {
-			return it, true, nil
+			return it, acc, true, nil
 		}
 	}
-	return upstream.Item{}, false, nil
+	return upstream.Item{}, acc, false, nil
 }
 
 // Cache hints (ADR 0001). What a person sees depends on who they are, so every
@@ -396,6 +456,11 @@ func (g *Gateway) decide(ctx context.Context, c call, digest, callID string) (de
 	case store.ActionDeny:
 		g.recordRefusal(ctx, c, callID, store.ActionDeny, "denied:"+dec.Reason)
 		// The model gets no rule details: they would help it probe the policy.
+		return decision{}, &refusal{msg: "Denied by your organisation's Privo policy.", class: "denied"}
+	case store.ActionAsk:
+		// Handled by the approval gate below.
+	default:
+		g.recordRefusal(ctx, c, callID, store.ActionDeny, "denied:invalid_action")
 		return decision{}, &refusal{msg: "Denied by your organisation's Privo policy.", class: "denied"}
 	}
 	if c.action != "tools/call" {
@@ -843,12 +908,15 @@ func (g *Gateway) disabledByUserMsg(alias, tool string) string {
 }
 
 func (g *Gateway) callTool(ctx context.Context, p auth.Principal, params *mcp.CallToolParamsRaw) (mcp.Result, error) {
-	it, ok, disabledByUser, err := g.findTool(ctx, p, params.Name)
+	it, acc, ok, disabledByUser, err := g.findTool(ctx, p, params.Name)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		go g.recordHidden(context.WithoutCancel(ctx), p, upstream.KindTool, "tools/call", func(it upstream.Item) bool { return PublicName(it.Alias, it.Name) == params.Name })
+		name := params.Name
+		g.enqueueHidden(func(hctx context.Context) { //nolint:contextcheck // background worker pool intentionally outlives request contexts so response timing stays constant
+			g.recordHidden(hctx, p, acc, upstream.KindTool, "tools/call", func(it upstream.Item) bool { return PublicName(it.Alias, it.Name) == name })
+		})
 		return notFound("Tool", params.Name), nil
 	}
 	if disabledByUser {
@@ -896,12 +964,15 @@ func (g *Gateway) callTool(ctx context.Context, p auth.Principal, params *mcp.Ca
 }
 
 func (g *Gateway) getPrompt(ctx context.Context, p auth.Principal, params *mcp.GetPromptParams) (mcp.Result, error) {
-	it, ok, err := g.find(ctx, p, upstream.KindPrompt, params.Name)
+	it, acc, ok, err := g.find(ctx, p, upstream.KindPrompt, params.Name)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		go g.recordHidden(context.WithoutCancel(ctx), p, upstream.KindPrompt, "prompts/get", func(it upstream.Item) bool { return PublicName(it.Alias, it.Name) == params.Name })
+		name := params.Name
+		g.enqueueHidden(func(hctx context.Context) { //nolint:contextcheck // background worker pool intentionally outlives request contexts so response timing stays constant
+			g.recordHidden(hctx, p, acc, upstream.KindPrompt, "prompts/get", func(it upstream.Item) bool { return PublicName(it.Alias, it.Name) == name })
+		})
 		return nil, invalidParams("prompt %q is not available", params.Name)
 	}
 	args, err := json.Marshal(params.Arguments) // map[string]string: keys sorted by encoding/json
@@ -943,13 +1014,15 @@ func (g *Gateway) readResource(ctx context.Context, p auth.Principal, params *mc
 	if !ok {
 		return nil, invalidParams("resource %q is not a Privo resource URI", params.URI)
 	}
-	items, err := g.visible(ctx, p, upstream.KindResource)
+	items, acc, err := g.allowedItems(ctx, p, upstream.KindResource)
 	if err != nil {
 		return nil, err
 	}
 	idx := slices.IndexFunc(items, func(c upstream.Item) bool { return c.Alias == alias && c.Name == up })
 	if idx < 0 {
-		go g.recordHidden(context.WithoutCancel(ctx), p, upstream.KindResource, "resources/read", func(it upstream.Item) bool { return it.Alias == alias && it.Name == up })
+		g.enqueueHidden(func(hctx context.Context) { //nolint:contextcheck // background worker pool intentionally outlives request contexts so response timing stays constant
+			g.recordHidden(hctx, p, acc, upstream.KindResource, "resources/read", func(it upstream.Item) bool { return it.Alias == alias && it.Name == up })
+		})
 		return nil, resourceNotFound("resource %q is not available", params.URI)
 	}
 	it := items[idx]
@@ -970,9 +1043,91 @@ func (g *Gateway) readResource(ctx context.Context, p auth.Principal, params *mc
 	return result, err
 }
 
-// hiddenWindow is how often one caller's calls on one server for one reason
-// are recorded when their teams or toolset keep it from them.
-const hiddenWindow = time.Minute
+const (
+	// hiddenWindow is how often one caller's calls on one server for one reason
+	// are recorded when their teams or toolset keep it from them.
+	hiddenWindow = time.Minute
+	// hiddenMaxKeys strictly caps the in-memory deduplication window map.
+	hiddenMaxKeys = 10000
+	// hiddenWorkers and hiddenQueueSize bound background hidden-call auditing
+	// so hallucinated or flooded unknown tool calls cannot spawn unbounded
+	// goroutines or starve SQLite.
+	hiddenWorkers     = 4
+	hiddenQueueSize   = 128
+	hiddenTaskTimeout = 5 * time.Second
+	hiddenDrainGrace  = 2 * time.Second
+)
+
+type hiddenEntry struct {
+	key string
+	at  time.Time
+}
+
+func (g *Gateway) clock() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+// runHiddenTask executes one background hidden-call audit task with a bounded
+// timeout and panic recovery so an unexpected error inside a worker never
+// crashes the gateway or leaks a worker goroutine.
+func (g *Gateway) runHiddenTask(wctx context.Context, task func(context.Context)) {
+	timeout := g.hiddenTaskTTL
+	if timeout <= 0 {
+		timeout = hiddenTaskTimeout
+	}
+	tctx, tcancel := context.WithTimeout(wctx, timeout)
+	defer tcancel()
+	defer func() {
+		if p := recover(); p != nil {
+			if g.Logger != nil {
+				g.Logger.Error("panic in hidden-call audit worker", "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+			}
+		}
+	}()
+	task(tctx)
+}
+
+// enqueueHidden submits a background hidden-call audit task to a fixed worker
+// pool without blocking the caller, keeping response timing constant while
+// capping concurrency and shedding load under flood.
+func (g *Gateway) enqueueHidden(fn func(context.Context)) {
+	var dropped int64
+	g.hiddenLifeMu.Lock()
+	if g.hiddenClosed {
+		g.hiddenLifeMu.Unlock()
+		return
+	}
+	if g.hiddenCh == nil {
+		wctx, cancel := context.WithCancel(context.Background())
+		ch := make(chan func(context.Context), hiddenQueueSize)
+		g.hiddenCancel = cancel
+		g.hiddenCh = ch
+		for range hiddenWorkers {
+			g.hiddenWG.Add(1)
+			go func() {
+				defer g.hiddenWG.Done()
+				for task := range ch {
+					if wctx.Err() != nil {
+						return
+					}
+					g.runHiddenTask(wctx, task)
+				}
+			}()
+		}
+	}
+	select {
+	case g.hiddenCh <- fn:
+	default:
+		dropped = g.hiddenDropped.Add(1)
+	}
+	g.hiddenLifeMu.Unlock()
+	if dropped > 0 && g.Logger != nil && g.firstInWindow("\x00hidden_audit_dropped") {
+		g.Logger.Warn("hidden-call audit queue saturated; dropping notices under flood", "dropped", dropped)
+	}
+}
 
 // recordHidden audits a call on something that exists and was accepted but
 // that the caller may not use. It runs after the answer, on its own, so the
@@ -984,11 +1139,7 @@ const hiddenWindow = time.Minute
 // answer stays that of an unknown name; the record says why, at most once a
 // minute per caller, server and reason. An unknown or unreviewed name is not
 // recorded: it would let anyone fill the audit.
-func (g *Gateway) recordHidden(ctx context.Context, p auth.Principal, kind, action string, match func(upstream.Item) bool) {
-	acc, err := g.access(ctx, p)
-	if err != nil {
-		return
-	}
+func (g *Gateway) recordHidden(ctx context.Context, p auth.Principal, acc store.Access, kind, action string, match func(upstream.Item) bool) {
 	for _, it := range g.Upstream.Items(p.OrgID) {
 		if it.Kind != kind || !match(it) {
 			continue
@@ -1019,24 +1170,48 @@ func (g *Gateway) recordHidden(ctx context.Context, p auth.Principal, kind, acti
 }
 
 // firstInWindow reports whether key was not seen in the last hiddenWindow,
-// and remembers it.
+// and remembers it in an O(1) strictly bounded FIFO table.
 func (g *Gateway) firstInWindow(key string) bool {
-	now := time.Now()
 	g.hiddenMu.Lock()
 	defer g.hiddenMu.Unlock()
+	now := g.clock()
 	if g.hidden == nil {
-		g.hidden = map[string]time.Time{}
+		g.hidden = map[string]*list.Element{}
+		g.hiddenOrder = list.New()
 	}
-	if last, ok := g.hidden[key]; ok && now.Sub(last) < hiddenWindow {
-		return false
+	capLimit := g.hiddenCap
+	if capLimit <= 0 {
+		capLimit = hiddenMaxKeys
 	}
-	if len(g.hidden) >= 10000 {
-		for k, t := range g.hidden {
-			if now.Sub(t) >= hiddenWindow {
-				delete(g.hidden, k)
-			}
+	if el, ok := g.hidden[key]; ok {
+		e := el.Value.(*hiddenEntry)
+		if now.Sub(e.at) < hiddenWindow {
+			return false
 		}
+		e.at = now
+		g.hiddenOrder.MoveToBack(el)
+		return true
 	}
-	g.hidden[key] = now
+	for front := g.hiddenOrder.Front(); front != nil; {
+		next := front.Next()
+		e := front.Value.(*hiddenEntry)
+		if now.Sub(e.at) < hiddenWindow {
+			break
+		}
+		g.hiddenOrder.Remove(front)
+		delete(g.hidden, e.key)
+		front = next
+	}
+	for len(g.hidden) >= capLimit {
+		front := g.hiddenOrder.Front()
+		if front == nil {
+			break
+		}
+		e := front.Value.(*hiddenEntry)
+		g.hiddenOrder.Remove(front)
+		delete(g.hidden, e.key)
+	}
+	el := g.hiddenOrder.PushBack(&hiddenEntry{key: key, at: now})
+	g.hidden[key] = el
 	return true
 }

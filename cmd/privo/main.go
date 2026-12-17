@@ -4,7 +4,7 @@
 //
 //	privo serve         run the gateway (default)
 //	privo version       print build information
-//	privo healthcheck   exit 0 if the local server is live (for container health checks)
+//	privo healthcheck [--live]   exit 0 if the local server is ready (or live with --live)
 //	privo token create  issue a token from the command line (needs the data directory)
 //	privo token generate  print a fresh token for PRIVO_BOOTSTRAP_TOKEN (touches nothing)
 //	privo backup        write a consistent snapshot of the database (the gateway may be running)
@@ -21,11 +21,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -84,7 +87,7 @@ func run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 	case "serve":
 		return serve(stderr, getenv)
 	case "healthcheck":
-		return healthcheck(stderr, getenv)
+		return healthcheck(args[1:], stderr, getenv)
 	case "token":
 		if len(args) < 2 || args[1] != "create" {
 			_, _ = fmt.Fprintln(stderr, "usage: privo token create --name NAME [--role owner|admin|auditor|approver|member] [--kind control|gateway] [--person NAME]\n       privo token generate")
@@ -113,25 +116,82 @@ func newLogger(w io.Writer, cfg config.Config) *slog.Logger {
 	return slog.New(h).With("service", "privo", "version", buildinfo.Version)
 }
 
-func healthcheck(stderr io.Writer, getenv func(string) string) int {
+func healthcheckTargets(listenAddr string) ([]string, error) {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return nil, err
+	}
+	if port == "" {
+		return nil, errors.New("missing port")
+	}
+	if host == "" {
+		return []string{net.JoinHostPort("127.0.0.1", port), net.JoinHostPort("::1", port)}, nil
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && addr.IsUnspecified() {
+		if addr.Is4() {
+			return []string{net.JoinHostPort("127.0.0.1", port)}, nil
+		}
+		return []string{net.JoinHostPort("::1", port)}, nil
+	}
+	return []string{net.JoinHostPort(host, port)}, nil
+}
+
+func healthcheck(args []string, stderr io.Writer, getenv func(string) string) int {
+	path := "/readyz"
+	switch {
+	case len(args) == 0:
+	case len(args) == 1 && args[0] == "--live":
+		path = "/livez"
+	default:
+		_, _ = fmt.Fprintln(stderr, "usage: privo healthcheck [--live]")
+		return 2
+	}
 	cfg, err := config.Load(getenv)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "privo: invalid configuration: %v\n", err)
 		return 2
 	}
-	_, port, _ := net.SplitHostPort(cfg.ListenAddr)
+	targets, err := healthcheckTargets(cfg.ListenAddr)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "privo: invalid listen address: %v\n", err)
+		return 2
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+port+"/livez", nil)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "privo: healthcheck: %v\n", err)
-		return 1
+	// Bypass HTTP_PROXY and refuse redirects: healthcheck only probes the local gateway.
+	// Cap per-target dial timeout at 1500ms so a stalled IPv4 loopback cannot starve
+	// the IPv6 fallback when PRIVO_LISTEN is a wildcard ":port".
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:       nil,
+			DialContext: (&net.Dialer{Timeout: 1500 * time.Millisecond}).DialContext,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		_, _ = fmt.Fprintf(stderr, "privo: healthcheck: status %d\n", resp.StatusCode)
-		return 1
+	defer client.CloseIdleConnections()
+	var lastErr error
+	for _, target := range targets {
+		probeURL := (&url.URL{Scheme: "http", Host: target, Path: path}).String()
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+		if reqErr != nil {
+			_, _ = fmt.Fprintf(stderr, "privo: healthcheck: %v\n", reqErr)
+			return 2
+		}
+		resp, doErr := client.Do(req) //nolint:gosec // local healthcheck probes operator-configured PRIVO_LISTEN
+		if doErr != nil {
+			lastErr = doErr
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			_, _ = fmt.Fprintf(stderr, "privo: healthcheck: status %d\n", resp.StatusCode)
+			return 1
+		}
+		return 0
 	}
-	return 0
+	_, _ = fmt.Fprintf(stderr, "privo: healthcheck: %v\n", lastErr)
+	return 1
 }

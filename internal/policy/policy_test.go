@@ -28,7 +28,8 @@ func TestEvaluate(t *testing.T) {
 	}{
 		{"no rules, default allow", nil, member, "allow", "allow"},
 		{"no rules, default deny", nil, member, "deny", "deny"},
-		{"bad default falls back to allow", nil, member, "maybe", "allow"},
+		{"bad default fails closed to deny", nil, member, "maybe", "deny"},
+		{"empty default fails closed to deny", nil, member, "", "deny"},
 		{"deny beats allow at same priority", []store.Policy{rule("a", "*", "*", "*", "allow", 0), rule("d", "github", "create_*", "*", "deny", 0)}, member, "allow", "deny"},
 		{"ask beats allow", []store.Policy{rule("a", "*", "*", "*", "allow", 0), rule("k", "*", "*", "role:member", "ask", 0)}, member, "allow", "ask"},
 		{"higher priority grant beats ask", []store.Policy{rule("k", "*", "*", "*", "ask", 0), rule("g", "github", "create_issue", "token:t1", "allow", 100)}, member, "allow", "allow"},

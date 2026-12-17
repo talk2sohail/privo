@@ -77,7 +77,7 @@ explains the two kinds.
 | --- | --- |
 | `privo serve` | Run the gateway |
 | `privo version` | Print the version |
-| `privo healthcheck` | The container's health check |
+| `privo healthcheck [--live]` | Check `/readyz` (or `/livez` with `--live`) on the configured `PRIVO_LISTEN` host (IPv4 and IPv6) |
 | `privo config show` | Every setting, its value and its source |
 | `privo token generate` | Print a new token, for the first boot |
 | `privo token create` | Make a token in the database |
