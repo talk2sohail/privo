@@ -92,7 +92,7 @@ func TestEnqueueHiddenBoundsConcurrencyAndShedsFlood(t *testing.T) {
 }
 
 func TestGatewayCloseDrainsAndCancelsHiddenWorkers(t *testing.T) {
-	t.Run("close_without_any_tasks", func(t *testing.T) {
+	t.Run("close_without_any_tasks", func(*testing.T) {
 		g := &Gateway{}
 		g.Close()
 		g.Close() // idempotent
